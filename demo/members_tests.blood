@@ -1,0 +1,301 @@
+/// Adding and removing servers, one thing at a time.
+namespace raft.demo
+
+fn home(i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(PORT + i.to_u16()) }
+
+fn next(w: Want, now: Vec<Seat>) -> Result<(Option<raft.Change>, Answer), raft.CantChange> { try { w.step(7, now)? } }
+
+test "one step at a time leads to what's wanted, and then none is needed" {
+    let one = Seat { id: 1, at: home(0), votes: true }
+    let two = Seat { id: 2, at: home(1), votes: false }
+    let add: Want = .In { id: 2, at: home(1) }
+    assert next(add, [one]) == .Ok((.Some(.Add { id: 2, about: about(7, home(1)) }), .Unsure))
+    assert next(add, [one, two]) == .Ok((.Some(.Promote(2)), .Done))
+    assert next(add, [one, Seat { votes: true, ..two }]) == .Ok((.None, .Done))
+    // Another server has the address, or this one has another.
+    assert next(.In { id: 3, at: home(1) }, [one, two]) == .Err(.Already)
+    assert next(.In { id: 2, at: home(2) }, [one, two]) == .Err(.Already)
+    assert next(.Out(2), [one, two]) == .Ok((.Some(.Remove(2)), .Done))
+    assert next(.Out(2), [one]) == .Ok((.None, .Nothing))
+}
+
+fn again_want(b: [u8]) -> Option<Want> { try { Want.from_bytes(b)? } }
+
+fn again_status(b: [u8]) -> Option<Status> { try { Status.from_bytes(b)? } }
+
+test "what's wanted, and who is in the group, come back from their bytes, and not from a part of them" {
+    let wants: Vec<Want> = [.In { id: 300, at: std.sys.SocketAddr.parse("10.1.2.3:65535")? }, .Out(77)]
+    for w in wants {
+        let b = w.to_bytes().into_vec()
+        assert again_want(b) == .Some(w)
+        for n in 0..b.len() { assert again_want(b.view_of()[..n]).is_none() }
+        b.push(0)
+        assert again_want(b).is_none()
+    }
+    let seats_now = [Seat { id: 1, at: home(0), votes: true }, Seat { id: 9, at: std.sys.SocketAddr.parse("10.1.2.3:80")?, votes: false }]
+    for few in 0..3 {
+        let s = Status { id: 9, role: .Leader, term: 4, leader: .Some(9), applied: 5, keys: 6, seats: seats_now[..few].to_vec() }
+        let b = s.to_bytes().into_vec()
+        assert again_status(b) == .Some(s)
+        for n in 0..b.len() { assert again_status(b.view_of()[..n]).is_none() }
+        if few == 0 { continue }
+        // The last byte says whether that server has a vote.
+        b[b.len() - 1] = 2
+        assert again_status(b).is_none()
+    }
+    let members = [raft.Member { id: x.id, votes: x.votes, about: about(7, x.at) } for x in seats_now]
+    assert seats(members) == seats_now && group_in(members) == .Some(7) && group_in([]).is_none()
+}
+
+test "a client gets to the leader, even if it only knows servers that were taken out" {
+    let c = Client { servers: [home(1), home(2)] }
+    // They only know each other and one more.
+    let says: Vec<Answer> = [.Done, .Try([home(3)]), .Try([home(1)]), .Try([home(2), home(0)])]
+    let asked: Vec<u64> = []
+    for _ in 0..10 {
+        let i = (c.servers[c.at].port() - PORT).to_u64()
+        asked.push(i)
+        if c.heed(.Some(says[i].clone())) { break }
+    }
+    assert asked == [1, 2, 3, 0]
+    // It stays with the one that answered, and if that's down it goes on to the next.
+    assert !c.heed(.Some(.Unsure)) && !c.heed(.Some(.Cant(.Behind))) && c.servers[c.at] == home(0)
+    assert !c.heed(.None) && c.servers[c.at] == home(1)
+    assert !c.heed(.Some(.Ask(home(7)))) && c.servers[c.at] == home(7) && c.servers.len() == 5
+    assert c.heed(.Some(.Cant(.Used))) && c.heed(.Some(.Cant(.Already))) && c.heed(.Some(.Nothing))
+}
+
+/// Asks the server that leads, if there's one.
+fn asked_leader(mut servers: Vec<Server>, w: Want) -> Option<Answer> needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error, std.sys.IoError } {
+    let at: Option<std.sys.SocketAddr> = .None
+    servers.for_each { s => if s.node.role() == raft.Role.Leader { for x in s.status().seats { if x.id == s.status().id { at = .Some(x.at) } } } }
+    let .Some(there) = at else { return .None }
+    asked_at(mut servers, there.port(), w)?
+}
+
+fn asked_at(mut servers: Vec<Server>, port: u16, w: Want) -> Option<Answer> needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(CHANGE)
+    bytes.push_bytes(w.to_bytes())
+    match call_at(mut servers, port, bytes)? { .Some(back) => again_answer(back), .None => .None }
+}
+
+/// How many links the server made that are still there.
+fn made(s: Server) -> u64 {
+    let n: u64 = 0
+    s.links.for_each { l => if l.ours { n += 1 } }
+    n
+}
+
+fn ids(s: Server) -> Vec<u64> { [x.id for x in s.status().seats if x.votes] }
+
+test "a new server gets everything and a vote, and can be taken out again" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        for i in 0..3 { servers.push(Server.open(Options { dir: "d$i", ..options(2, i, 1) })?) }
+        let_pass(mut servers, 3000)?
+        assert servers[2].status().seats.is_empty() && servers[2].status().leader.is_none() && servers[2].links.is_empty_linear()
+        let leader = servers[0].status().leader ?? 0
+        let follower = 3 - leader
+        let add: Want = .In { id: 3, at: home(2) }
+        // Only the leader can do it, and the others know where it is. The new one knows nothing.
+        assert asked_at(mut servers, PORT + (follower - 1).to_u16(), add)? == .Some(.Ask(home(leader - 1)))
+        assert asked_at(mut servers, PORT + 2, add)? == .Some(.Try([]))
+        assert asked_leader(mut servers, add)? == .Some(.Unsure)
+        let_pass(mut servers, 500)?
+        for s in servers { assert s.status().seats.len() == 3 && ids(s) == [1, 2] }
+        assert asked_leader(mut servers, add)? == .Some(.Done)
+        let_pass(mut servers, 500)?
+        for s in servers { assert ids(s) == [1, 2, 3] && s.status().leader == .Some(leader) && s.dials.len() == 2 }
+        // Another server has that address, but only the leader can be sure of that.
+        assert asked_at(mut servers, PORT + (follower - 1).to_u16(), .In { id: 4, at: home(2) })? == .Some(.Ask(home(leader - 1)))
+        // Asking again changes nothing, but it's checked that this is still so.
+        let before = servers[leader - 1].status().applied
+        assert asked_leader(mut servers, add)? == .Some(.Done)
+        assert servers[leader - 1].status().applied > before && ids(servers[0]) == [1, 2, 3]
+        // Now the leader leaves, so the other two need each other.
+        assert asked_leader(mut servers, .Out(leader))? == .Some(.Done)
+        let_pass(mut servers, 3000)?
+        let kept: Vec<u64> = [follower, 3]
+        for i in 0..3 {
+            assert ids(servers[i]) == kept
+            // Nobody stays connected to the one that left.
+            let n = if i + 1 == leader { 2 } else { 1 }
+            assert servers[i].dials.len() == n && made(servers[i]) == n
+        }
+        assert kept.contains(servers[2].status().leader ?? 0) && servers[leader - 1].status().leader.is_none()
+        // It sends clients on to the others.
+        assert asked_at(mut servers, PORT + (leader - 1).to_u16(), add)? == .Some(.Try([home(k - 1) for k in kept]))
+        assert asked_leader(mut servers, .Out(leader))? == .Some(.Nothing)
+        assert asked_leader(mut servers, .In { id: leader, at: home(leader - 1) })? == .Some(.Cant(.Used))
+        assert asked_leader(mut servers, .In { id: 4, at: home(2) })? == .Some(.Cant(.Already))
+    } }
+}
+
+test "a server that comes back finds the group from its folder, but only at the same address" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        for i in 0..2 { servers.push(Server.open(Options { dir: "d$i", ..options(1, i, 1) })?) }
+        let_pass(mut servers, 1500)?
+        assert asked_leader(mut servers, .In { id: 2, at: home(1) })? == .Some(.Unsure)
+        let_pass(mut servers, 500)?
+        assert asked_leader(mut servers, .In { id: 2, at: home(1) })? == .Some(.Done)
+        close_all(std.mem.replace(mut servers, Vec.new_linear<Server>()))
+        let moved = try { Server.open(Options { at: home(5), dir: "d1", ..options(1, 1, 1) })? }
+        match move moved {
+            .Ok(s) => {
+                Server.close(move s)
+                assert false
+            },
+            .Err(e) => assert e == .Moved(home(1)),
+        }
+        // What the first one is told to begin with doesn't matter anymore.
+        servers.push(Server.open(Options { dir: "d0", ..options(3, 0, 1) })?)
+        servers.push(Server.open(Options { dir: "d1", ..options(1, 1, 1) })?)
+        // This is so before they've said a word to each other.
+        for s in servers { assert s.node.members().len() == 2 }
+        let_pass(mut servers, 3000)?
+        for s in servers { assert ids(s) == [1, 2] && s.status().leader.is_some() && !s.met_stranger() }
+    } }
+}
+
+test "a folder decides who is in the group, and a new one needs a list that fits" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let first = Server.open(options(1, 0, 1))?
+        defer Server.close(move first)
+        first.turn(std.time.millis(0))?
+        Server.close(std.mem.replace(mut first, Server.open(Options { dir: "y", at: home(1), servers: [home(1)], ..options(1, 0, 1) })?))
+        // Nothing has changed in the group since it began, so only the folder's start can say it.
+        let s = Server.open(options(3, 0, 1))?
+        defer Server.close(move s)
+        assert ids(s) == [1] && s.node.members().len() == 1
+        let wrong: Vec<Options> = [
+            Options { dir: "x", id: 0, ..options(3, 1, 1) },
+            Options { dir: "x", id: 4, ..options(3, 1, 1) },
+            Options { dir: "x", at: home(2), ..options(3, 1, 1) },
+        ]
+        for o in wrong {
+            match try { Server.open(o)? } {
+                .Ok(open) => {
+                    Server.close(move open)
+                    assert false
+                },
+                .Err(e) => assert e == .Config(.NotAVoter),
+            }
+        }
+    } }
+}
+
+test "messages go over the server's own link, or else over the newest one from there" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        for i in 0..2 { servers.push(Server.open(Options { dir: "d$i", ..options(2, i, 1) })?) }
+        let_pass(mut servers, 1000)?
+        let poller = std.sys.Poll.open()?
+        defer close_poller(mut poller)
+        // Two each from a server it doesn't know, and from the one it does.
+        let group = group_of([home(0), home(1)])
+        let more = Vec.new_linear<Link>()
+        defer more.drain_with { move l => Link.close(move l, mut poller) }
+        for id in [9u64, 9, 2, 2] {
+            more.push(Link.dial(1, home(0), group, id, 1, mut poller)?)
+            for _ in 0..4 {
+                for l in mut more {
+                    l.push(mut poller, std.sys.Clock.now())
+                    let _ = l.pull(.Some(group))
+                }
+                let_pass(mut servers, 5)?
+            }
+        }
+        let from: Vec<Option<u64>> = [l.peer for l in servers[0].links]
+        let last = from.len() - 1
+        assert from.len() == 6 && from[last - 3] == .Some(9) && from[last - 2] == .Some(9) && from[last] == .Some(2)
+        assert servers[0].link_to(9) == .Some(last - 2) && servers[0].link_to(7).is_none()
+        let known = servers[0].link_to(2) ?? 99
+        assert known < last && servers[0].links[known].ours
+    } }
+}
+
+test "a leader that's cut off doesn't say that the group is as wanted" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        for i in 0..2 { servers.push(Server.open(Options { dir: "d$i", ..options(2, i, 1) })?) }
+        let_pass(mut servers, 3000)?
+        let leader = servers[0].status().leader ?? 0
+        // From here on, only the leader gets any turns.
+        let alone = Vec.new_linear<Server>()
+        defer close_all(move alone)
+        alone.push(servers.remove(leader - 1)?)
+        assert asked_leader(mut alone, .Out(9))? == .Some(.Unsure)
+        assert alone[0].status().leader.is_none()
+    } }
+}
+
+test "a server that was added by one group doesn't listen to another" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(Options { dir: "a", ..options(1, 0, 1) })?)
+        servers.push(Server.open(Options { dir: "b", at: home(1), servers: [home(1)], ..options(1, 0, 1) })?)
+        servers.push(Server.open(Options { dir: "c", id: 2, at: home(2), servers: [], ..options(1, 0, 1) })?)
+        let_pass(mut servers, 1500)?
+        let add: Want = .In { id: 2, at: home(2) }
+        assert asked_at(mut servers, PORT, add)? == .Some(.Unsure)
+        let_pass(mut servers, 500)?
+        assert asked_at(mut servers, PORT, add)? == .Some(.Done)
+        assert asked_at(mut servers, PORT + 1, add)? == .Some(.Unsure)
+        let_pass(mut servers, 500)?
+        assert asked_at(mut servers, PORT + 1, add)? == .Some(.Cant(.Behind))
+        assert servers[2].met_stranger() && group_in(servers[2].node.members()) == .Some(group_of([home(0)]))
+    } }
+}
+
+test "a connection carries messages both ways, until the group turns out to be another" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } { provide { std.sim.NetEnv } {
+        let listener = std.sys.Net.listen(home(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        defer close_poller(mut poller)
+        let a = Link.dial(1, home(0), 7, 5, 1, mut poller)?
+        defer Link.close(move a, mut poller)
+        std.sim.Env.advance(std.time.millis(5))
+        let fd = std.sys.Net.accept(listener)?
+        let b = Link.accepted(move fd, 2, mut poller)?
+        defer Link.close(move b, mut poller)
+        let m = raft.Message { from: 5, to: 1, term: 3, body: .Outdated }
+        // This end doesn't know yet who that is, so it has nowhere to send this.
+        b.send(m)
+        assert b.waiting() == 0 && b.peer.is_none()
+        a.send(m)
+        assert carried(mut a, mut b, .None, mut poller) == [3]
+        assert b.peer == .Some(5) && !b.ours && a.ours
+        b.send(raft.Message { term: 4, ..m.clone() })
+        assert carried(mut b, mut a, .Some(7), mut poller) == [4]
+        a.send(m)
+        assert carried(mut a, mut b, .Some(7), mut poller) == [3]
+        a.send(m)
+        assert carried(mut a, mut b, .Some(8), mut poller) == [0] && b.dead
+    } }
+}
+
+/// What gets from `a` to `b` in a while: the terms of the messages, and 0 for word of another group.
+fn carried(mut a: Link, mut b: Link, group: Option<u64>, mut poller: std.sys.Poller) -> Vec<u64> needs { Io, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    let got: Vec<u64> = []
+    for _ in 0..10 {
+        a.push(mut poller, std.sys.Clock.now())
+        std.sim.Env.advance(std.time.millis(1))
+        for x in b.pull(group) {
+            match x {
+                .Message(m) => got.push(m.term),
+                .OtherGroup => got.push(0),
+                _ => got.push(99),
+            }
+        }
+    }
+    got
+}

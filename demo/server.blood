@@ -5,9 +5,13 @@
 namespace raft.demo
 
 pub struct Options {
-    /// Which of `servers` this is, counted from 1.
     pub id: u64,
-    /// Where all servers can be reached. Every one of them must be given the same list.
+    /// Where the others can reach this server. It can't move later.
+    pub at: std.sys.SocketAddr,
+    /// The addresses of the servers that begin the group: of server 1, 2 and so on. All of them must be
+    /// given the same list. A server that will be added to a group gets none.
+    ///
+    /// This only matters for a new folder. After that, the folder says who is in the group.
     pub servers: Vec<std.sys.SocketAddr>,
     /// The folder for what has to survive a crash.
     pub dir: str,
@@ -26,12 +30,14 @@ pub enum Error {
     Io { kind: std.sys.IoKind },
     /// `id` isn't one of `servers`, or what's on disk doesn't fit together.
     Config { why: raft.BadConfig },
+    /// The group knows this server under another address.
+    Moved { from: std.sys.SocketAddr },
     /// The snapshot isn't one of this program's.
     Snapshot,
 }
 
 /// How things stand, as one server sees them.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Status {
     pub id: u64,
     pub role: raft.Role,
@@ -40,27 +46,41 @@ pub struct Status {
     /// How far it has got in the list of entries.
     pub applied: u64,
     pub keys: u64,
+    /// Who is in the group, counting only changes that are committed. A server that's to be added knows of
+    /// nobody at first.
+    pub seats: Vec<Seat>,
 }
 
 /// A request that was proposed, and who gets the answer once it's committed.
-@derive(Copy)
-struct Waiter { place: raft.Place, link: u64, stream: u32 }
+struct Waiter {
+    place: raft.Place,
+    link: u64,
+    stream: u32,
+    /// The answer, if that's known already. Otherwise it's what the store says.
+    then: Option<Answer> = .None,
+}
 
 /// The connections this server makes to others.
 @derive(Copy)
-priv struct Dial { peer: u64, addr: std.sys.SocketAddr, link: Option<u64> = .None, after: u64 = 0 }
+priv struct Dial {
+    peer: u64,
+    addr: std.sys.SocketAddr,
+    link: Option<u64> = .None,
+    after: u64 = 0,
+}
 
 pub linear struct Server {
     priv id: u64,
-    priv group: u64,
     priv node: raft.Node,
     priv disk: raft.disk.Disk,
     priv store: Store = Store {},
     priv applied: u64 = 0,
+    /// Who is in the group, as of `applied`.
+    priv seats: Vec<Seat>,
     priv listener: std.os.Fd,
     priv poller: std.sys.Poller,
     priv links: Vec<Link>,
-    priv dials: Vec<Dial>,
+    priv dials: Vec<Dial> = [],
     /// The key of the next link. The listener has 0.
     priv next_key: u64 = 1,
     /// In the order of their places.
@@ -78,40 +98,35 @@ const MAX_LINKS: u64 = 200
 
 /// Starts a server on what's in its folder.
 pub fn Server.open(o: Options) -> Server needs { Io, std.sys.Fs } fails { Error } {
-    if o.id == 0 || o.id > o.servers.len() { fail .Config(raft.BadConfig.NotAVoter) }
+    if o.id == 0 || (!o.servers.is_empty() && (o.id > o.servers.len() || o.servers[o.id - 1] != o.at)) { fail .Config(raft.BadConfig.NotAVoter) }
     let (disk, saved) = try { raft.disk.Disk.open(o.dir, o.id)? } catch { e => fail Error.Disk(e) }
     errdefer raft.disk.Disk.close(move disk)
-    let config = raft.Config { id: o.id, members: raft.voters([i + 1 for i in 0..o.servers.len()]), heartbeat_ticks: 2, snapshot_bytes: o.snapshot_bytes, seed: o.seed }
+    let group = group_of(o.servers)
+    let members = [raft.Member { id: i + 1, about: about(group, o.servers[i]) } for i in 0..o.servers.len()]
+    let agreed = seats(if saved.snapshot is .Some(old) { old.members.list.clone() } else { members.clone() })
+    let config = raft.Config { id: o.id, members, heartbeat_ticks: 2, snapshot_bytes: o.snapshot_bytes, seed: o.seed }
     let node = try { raft.Node.new(config, move saved)? } catch { e => fail Error.Config(e) }
-    let listener = try { std.sys.Net.listen(o.servers[o.id - 1], std.sys.ListenOptions {})? } catch { e => fail Error.Io(e.kind) }
+    for x in seats(node.members()) { if x.id == o.id && x.at != o.at { fail Error.Moved(x.at) } }
+    let listener = try { std.sys.Net.listen(o.at, std.sys.ListenOptions {})? } catch { e => fail Error.Io(e.kind) }
     errdefer std.sys.Net.close_quiet(move listener)
     // Otherwise `accept_nonblocking` waits when there's nobody left to accept.
     io(try { std.sys.Net.set_nonblocking(listener, true)? })?
     let poller = io(try { std.sys.Poll.open()? })?
     errdefer close_poller(mut poller)
     io(try { std.sys.Poll.register_fd(mut poller, listener.borrow(), token(0), std.sys.Interest.of(.Readable))? })?
-    let dials: Vec<Dial> = []
-    for i in 0..o.servers.len() { if i + 1 != o.id { dials.push(Dial { peer: i + 1, addr: o.servers[i] }) } }
     let tick = std.num.max(o.tick.ns, 1).to_u64()
     Server {
         id: o.id,
-        group: group_of(o.servers),
         node,
         disk: move disk,
         listener: move listener,
         poller: move poller,
         links: Vec.new_linear<Link>(),
-        dials,
+        seats: agreed,
         waiters: std.VecDeque.new<Waiter>(),
         tick,
         next_tick: std.sys.Clock.now() + tick,
     }
-}
-
-/// A number that's the same for servers with the same list.
-fn group_of(servers: Vec<std.sys.SocketAddr>) -> u64 {
-    let names = [a.text() for a in servers]
-    std.hash.wyhash(std.text.join(names, " "), 0)
 }
 
 /// Stops at once. That's no different from a crash, and as safe.
@@ -130,10 +145,10 @@ priv fn io<T>(move r: Result<T, std.sys.IoError>) -> T fails { Error } {
 }
 
 pub fn Server.status(s: Server) -> Status {
-    Status { id: s.id, role: s.node.role(), term: s.node.term(), leader: s.node.leader(), applied: s.applied, keys: s.store.len() }
+    Status { id: s.id, role: s.node.role(), term: s.node.term(), leader: s.node.leader(), applied: s.applied, keys: s.store.len(), seats: s.seats.clone() }
 }
 
-/// Whether a server called that was started with another list of servers.
+/// Whether a server from another group has called.
 pub fn Server.met_stranger(s: Server) -> bool { s.stranger }
 
 /// Waits up to `wait` for something to happen, and does all there is to do. Call it again and again.
@@ -174,11 +189,12 @@ priv fn Server.link(s: Server, key: u64) -> Option<u64> { s.links.find_index { l
 /// Takes in what arrived on a link.
 priv fn Server.hear(mut s: Server, key: u64) needs { Io } {
     let .Some(i) = s.link(key) else { return }
-    for a in s.links[i].pull(s.group) {
+    for a in s.links[i].pull(group_in(s.node.members())) {
         match a {
             .Message(m) => s.node.receive(m),
             .Request { stream, r } => s.ask(key, stream, r),
             .Status(stream) => s.links[i].reply(stream, s.status().to_bytes()),
+            .Change { stream, w } => s.change(key, stream, w),
             .OtherGroup => { s.stranger = true },
         }
     }
@@ -189,9 +205,43 @@ priv fn Server.hear(mut s: Server, key: u64) needs { Io } {
 priv fn Server.ask(mut s: Server, link: u64, stream: u32, r: Request) {
     match try { s.node.propose(r.to_bytes().into_vec())? } {
         .Ok(place) => s.waiters.push_back(Waiter { place, link, stream }),
-        .Err(e) => s.answer(link, stream, .Ask(e.leader)),
+        .Err(_) => s.answer(link, stream, s.elsewhere()),
     }
 }
+
+/// Where a client should go instead of this server. One that was taken out may be the only one that a
+/// client knows, so it says who the others were.
+fn Server.elsewhere(s: Server) -> Answer {
+    let others: Vec<std.sys.SocketAddr> = []
+    for x in seats(s.node.members()) {
+        if s.node.leader() == .Some(x.id) { return .Ask(x.at) }
+        if x.id != s.id { others.push(x.at) }
+    }
+    .Try(others)
+}
+
+/// Takes the next step towards what a client wants of the group. The answer comes once that's committed.
+priv fn Server.change(mut s: Server, link: u64, stream: u32, w: Want) {
+    let members = s.node.members()
+    let .Some(group) = group_in(members) else { return s.answer(link, stream, s.elsewhere()) }
+    match try { s.start(w, group, seats(members))? } {
+        .Ok((place, then)) => s.waiters.push_back(Waiter { place, link, stream, then: .Some(then) }),
+        .Err(.NotLeader(_)) => s.answer(link, stream, s.elsewhere()),
+        .Err(why) => s.answer(link, stream, .Cant(why)),
+    }
+}
+
+priv fn Server.start(mut s: Server, w: Want, group: u64, now: Vec<Seat>) -> (raft.Place, Answer) fails { raft.CantChange } {
+    // Another server may know better than this one what `now` is.
+    if s.node.role() != raft.Role.Leader { fail .NotLeader(.None) }
+    let (change, then) = w.step(group, now)?
+    if change is .Some(c) { return (s.node.change(c)?, then) }
+    // That there's nothing to do has to be committed too, since the others may have moved on without it.
+    (s.node.propose(nothing()) ?? fail raft.CantChange.NotLeader(.None), then)
+}
+
+/// An entry that changes nothing.
+priv fn nothing() -> Vec<u8> { Request { id: 0, command: .Get("") }.to_bytes().into_vec() }
 
 /// Answers a request, if the client is still there.
 priv fn Server.answer(mut s: Server, link: u64, stream: u32, a: Answer) {
@@ -205,7 +255,7 @@ fn Server.act(mut s: Server) needs { std.sys.Fs } fails { Error } {
         s.node.saved(u)
     }
     for m in s.node.take_messages() {
-        if (s.links.find_index { l => l.peer == .Some(m.to) }) is .Some(i) { s.links[i].send(m) }
+        if s.link_to(m.to) is .Some(i) { s.links[i].send(m) }
     }
     for c in s.node.take_committed() {
         match c {
@@ -216,10 +266,14 @@ fn Server.act(mut s: Server) needs { std.sys.Fs } fails { Error } {
                 let a: Answer = if r is .Some(whole) { s.store.apply(whole) } else { .Unsure }
                 s.settle(place, a)
             },
-            // This program doesn't change who is in the group yet.
-            .Members { place, .. } => { s.applied = place.index },
-            .Snapshot { place, data, .. } => {
+            .Members { place, members } => {
                 s.applied = place.index
+                s.seats = seats(members)
+                s.settle(place, .Done)
+            },
+            .Snapshot { place, members, data } => {
+                s.applied = place.index
+                s.seats = seats(members)
                 s.store = Store.from_bytes(data) ?? fail Error.Snapshot
                 s.settle(place, .Unsure)
             },
@@ -230,16 +284,36 @@ fn Server.act(mut s: Server) needs { std.sys.Fs } fails { Error } {
     if s.node.wants_snapshot() { s.node.snapshot(s.store.to_bytes().into_vec()) }
 }
 
+/// The link for messages to a server. If this one didn't make any, because it doesn't know that server
+/// or can't reach it, the newest one that server made will do.
+fn Server.link_to(s: Server, id: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.links.len() {
+        if s.links[i].peer != .Some(id) { continue }
+        if s.links[i].ours { return .Some(i) }
+        found = .Some(i)
+    }
+    found
+}
+
 /// Answers whoever waits for the entry at `place`. Others that wait for one up to there lost theirs.
-fn Server.settle(mut s: Server, place: raft.Place, a: Answer) {
-    while s.waiters.front() is .Some(w) && w.place.index <= place.index {
-        s.answer(w.link, w.stream, if w.place == place { a } else { .Unsure })
-        let _ = s.waiters.pop_front()
+fn Server.settle(mut s: Server, place: raft.Place, move a: Answer) {
+    let theirs = move a
+    while s.waiters.front() is .Some(next) && next.place.index <= place.index {
+        let w = s.waiters.pop_front() ?? break
+        let told: Answer = if w.place != place { .Unsure } else { w.then ?? std.mem.replace(mut theirs, .Unsure) }
+        s.answer(w.link, w.stream, told)
     }
 }
 
 /// Sends what's waiting, drops links that are over, and dials the servers that have none.
 priv fn Server.tend(mut s: Server, now: u64) needs { Io } {
+    let members = s.node.members()
+    let others = [x for x in seats(members) if x.id != s.id]
+    for x in others { if !s.dials.any({ d => d.peer == x.id }) { s.dials.push(Dial { peer: x.id, addr: x.at }) } }
+    // What a leader still has to tell a server that leaves goes over the link that one made.
+    for d in s.dials { if !others.any({ x => x.id == d.peer }) && d.link is .Some(key) && s.link(key) is .Some(i) { s.links[i].dead = true } }
+    s.dials.retain { d => others.any({ x => x.id == d.peer }) }
     let i: u64 = 0
     while i < s.links.len() {
         s.links[i].push(mut s.poller, now)
@@ -254,11 +328,12 @@ priv fn Server.tend(mut s: Server, now: u64) needs { Io } {
         } }
         Link.close(move l, mut s.poller)
     }
+    let .Some(group) = group_in(members) else { return }
     for k in 0..s.dials.len() {
         if s.dials[k].link.is_some() || now < s.dials[k].after { continue }
         s.next_key += 1
         s.dials[k].after = now + REDIAL
-        let l = Link.dial(s.dials[k].peer, s.dials[k].addr, s.group, s.next_key, mut s.poller) ?? continue
+        let l = Link.dial(s.dials[k].peer, s.dials[k].addr, group, s.id, s.next_key, mut s.poller) ?? continue
         s.links.push(move l)
         s.dials[k].link = .Some(s.next_key)
     }
@@ -268,6 +343,7 @@ pub fn Status.to_bytes(s: Status) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let role: u64 = match s.role { .Follower => 0, .Candidate => 1, .Leader => 2 }
     for n in [s.id, role, s.term, s.leader ?? 0, s.applied, s.keys] { out.push_u64_le(n) }
+    push_seats(mut out, s.seats)
     out
 }
 
@@ -277,7 +353,7 @@ pub fn Status.from_bytes(bytes: [u8]) -> Status fails { std.Malformed } {
     let role: raft.Role = match number(mut r)? { 0 => .Follower, 1 => .Candidate, 2 => .Leader, _ => fail std.Malformed { at: r.pos() } }
     let term = number(mut r)?
     let leader = number(mut r)?
-    let s = Status { id, role, term, leader: if leader == 0 { .None } else { .Some(leader) }, applied: number(mut r)?, keys: number(mut r)? }
+    let s = Status { id, role, term, leader: if leader == 0 { .None } else { .Some(leader) }, applied: number(mut r)?, keys: number(mut r)?, seats: take_seats(mut r)? }
     ended(r)?
     s
 }

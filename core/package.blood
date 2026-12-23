@@ -3,7 +3,7 @@
 /// Pure Blood: `caps: []`, no FFI. It does no I/O and has no clock; the caller has both.
 Package {
     name: "raft"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

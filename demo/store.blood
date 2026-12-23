@@ -19,10 +19,14 @@ pub enum Answer {
     Done,
     /// An `Add` to something that isn't a whole number, or that got too large.
     CantAdd,
-    /// This server doesn't lead. If it knows who does, it says so.
-    Ask { server: Option<u64> },
+    /// This server doesn't lead, but the one at this address does.
+    Ask { leader: std.sys.SocketAddr },
+    /// This server doesn't lead, and doesn't know who does. These are the ones it knows of.
+    Try { others: Vec<std.sys.SocketAddr> },
     /// It may have been done or not. Ask again with the same id to find out: it won't be done twice.
     Unsure,
+    /// Only for a [[Want]]: the group can't be changed like that, or not now.
+    Cant { why: raft.CantChange },
 }
 
 /// A command with the id that its client picked for it. This is what the entries hold.
@@ -182,12 +186,20 @@ priv fn push_answer(mut out: std.bytes.Bytes, a: Answer) {
         .Nothing => out.push_byte(1),
         .Done => out.push_byte(2),
         .CantAdd => out.push_byte(3),
-        // The ids of servers start at 1.
-        .Ask(server) => {
+        .Ask(leader) => {
             out.push_byte(4)
-            out.push_u64_le(server ?? 0)
+            push_text(mut out, leader.text())
         },
-        .Unsure => out.push_byte(5),
+        .Try(others) => {
+            out.push_byte(5)
+            out.push_u64_le(others.len())
+            for at in others { push_text(mut out, at.text()) }
+        },
+        .Unsure => out.push_byte(6),
+        .Cant(why) => {
+            out.push_byte(7)
+            out.push_byte(match why { .NotLeader(_) => 0, .TooEarly => 1, .Used => 2, .Already => 3, .NotAMember => 4, .Behind => 5, .TooFew => 6 })
+        },
     }
 }
 
@@ -197,23 +209,35 @@ priv fn answer(mut r: std.bytes.Reader) -> Answer fails { std.Malformed } {
         .Some(1) => .Nothing,
         .Some(2) => .Done,
         .Some(3) => .CantAdd,
-        .Some(4) => {
-            let server = number(mut r)?
-            .Ask(if server == 0 { .None } else { .Some(server) })
+        .Some(4) => .Ask(address(mut r)?),
+        .Some(5) => {
+            let others: Vec<std.sys.SocketAddr> = []
+            for _ in 0..number(mut r)? { others.push(address(mut r)?) }
+            .Try(others)
         },
-        .Some(5) => .Unsure,
+        .Some(6) => .Unsure,
+        .Some(7) => .Cant(match r.u8() {
+            .Some(0) => .NotLeader(.None),
+            .Some(1) => .TooEarly,
+            .Some(2) => .Used,
+            .Some(3) => .Already,
+            .Some(4) => .NotAMember,
+            .Some(5) => .Behind,
+            .Some(6) => .TooFew,
+            _ => fail std.Malformed { at: r.pos() },
+        }),
         _ => fail std.Malformed { at: r.pos() },
     }
 }
 
-priv fn push_text(mut out: std.bytes.Bytes, s: str) {
+fn push_text(mut out: std.bytes.Bytes, s: str) {
     out.push_u64_le(s.len())
     out.push_str(s)
 }
 
 fn number(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } { r.u64_le() ?? fail std.Malformed { at: r.pos() } }
 
-priv fn text(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+fn text(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
     let len = number(mut r)?
     match r.take(len) { .Some(b) => std.text.from_utf8_slice(b)?, .None => fail std.Malformed { at: r.pos() } }
 }

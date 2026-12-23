@@ -10,7 +10,7 @@ server gets the same entries in the same order.
 Servers can be added and removed while the group runs.
 
 **This is unfinished, so don't trust it with data you need.** So far only the demo below has been built
-on it, and the demo can't add or remove servers yet.
+on it.
 
 There are two packages, and the demo:
 
@@ -25,8 +25,8 @@ ARM), and with 0.0.19 on macOS (Apple silicon).
 ## Install
 
 ```sh
-blood pkg add github:AnonJon/blood-raft@v0.1.0 --path core --name raft
-blood pkg add github:AnonJon/blood-raft@v0.1.0 --path disk --name raft.disk --caps Fs
+blood pkg add github:AnonJon/blood-raft@v0.2.0 --path core --name raft
+blood pkg add github:AnonJon/blood-raft@v0.2.0 --path disk --name raft.disk --caps Fs
 ```
 
 Leave out the second one if you bring your own storage.
@@ -67,9 +67,25 @@ If that was the leader, there's a pause of about a second until the others have 
 goes on without skipping or repeating a number. Start the server again and it catches up. With two
 servers stopped, nothing gets an answer until one is back.
 
-To run it on three computers, give all of them, and the client, the same
-`--servers 10.0.0.1:7101,10.0.0.2:7101,10.0.0.3:7101`. It has no passwords or encryption, so only do
-that on a network where you trust everyone.
+You can also replace a server while `count` runs. Start a new one, add it, and take an old one out:
+
+```sh
+./raft-demo serve 4 --at 127.0.0.1:7104
+```
+
+```sh
+./raft-demo add-server 4 127.0.0.1:7104
+./raft-demo remove-server 1
+./raft-demo status
+```
+
+`add-server` returns once the new one has everything and has a vote. Server 1 says when it isn't needed
+anymore, unless it was down when that happened. A number can't be used again, so the next one is 5.
+
+To run it on three computers, start each with the same
+`--servers 10.0.0.1:7101,10.0.0.2:7101,10.0.0.3:7101`. The other commands need `--servers` too, but one
+address that's up is enough. It has no passwords or encryption, so only do that on a network where you
+trust everyone.
 
 - **Many changes share one save.** On an Apple silicon Mac, all three servers on the same disk, one
   client gets 76 changes a second when it waits for each, and 1,900 when it asks for 60 at once.
@@ -79,7 +95,8 @@ that on a network where you trust everyone.
   twice. If it gives up after ten seconds, the change may still be made later.
 - **All data is held in memory,** and a value can be about 1 MB.
 
-[`demo/server.blood`](demo/server.blood) shows how to put the parts together.
+[`demo/server.blood`](demo/server.blood) shows how to put the parts together, and
+[`demo/members.blood`](demo/members.blood) how to add and remove servers.
 
 ## How it works
 
@@ -147,6 +164,8 @@ let place = node.change(.Add { id: 4, about: move address })?
    group.
 2. **`Add` it.** It gets a copy of everything, but no vote yet, so it can't hold up the others. `about` is
    for what they need to know to reach it, such as its address. They get it back in `members()`.
+   The new server hears from the leader before it knows of anyone, so let it answer over the connection
+   that the leader made.
 3. **`Promote` it** once it has caught up. Until then, that fails with `Behind`, so just try again.
 
 `Remove` takes a server out. Stop it once that's committed. If it was the leader, the others then elect a
@@ -207,11 +226,11 @@ To replace a server, add the new one before you remove the old one.
   flushed, the power goes or the program stops at every single change to the disk. Whole groups also
   run on such disks, with cuts in the middle of saves and disks that fail.
 - **The whole demo in a simulated world.** Real servers and clients run on a simulated network, clock and
-  disks, while servers crash, lose power, hang and get cut off in one direction or both. A checker then
-  looks for an order in which one correct store could have given all the answers.
-- **Real programs.** `demo/kill_test.py` starts three servers, kills or freezes them at random while
-  clients use them, and checks the answers in the same way.
-- **Planted bugs.** 292 bugs were put in on purpose, one at a time. The tests catch each of them.
+  disks, while servers crash, lose power, hang, get cut off in one direction or both, and are added and
+  removed. A checker then looks for an order in which one correct store could have given all the answers.
+- **Real programs.** `demo/kill_test.py` starts three servers, and kills, freezes or replaces them at
+  random while clients use them. It checks the answers in the same way.
+- **Planted bugs.** 330 bugs were put in on purpose, one at a time. The tests catch each of them.
 
 ```sh
 blood test --release

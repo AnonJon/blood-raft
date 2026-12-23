@@ -1,0 +1,122 @@
+/// Who is in the group and where to reach them, and what clients can ask to change about it.
+namespace raft.demo
+
+/// A server in the group.
+@derive(Copy, Eq, Show)
+pub struct Seat { pub id: u64, pub at: std.sys.SocketAddr, pub votes: bool }
+
+/// How the group should be. Asking twice does no harm, so a client can ask until it's so.
+@derive(Copy, Eq, Show)
+pub enum Want {
+    /// With the server `id`, which runs at `at`, and with a vote for it.
+    In { id: u64, at: std.sys.SocketAddr },
+    /// Without the server `id`.
+    Out { id: u64 },
+}
+
+/// The next step towards what's wanted, if one is needed, and what to answer once it's committed.
+fn Want.step(w: Want, group: u64, now: Vec<Seat>) -> (Option<raft.Change>, Answer) fails { raft.CantChange } {
+    match w {
+        .In { id, at } => {
+            for s in now { if (s.id == id) != (s.at == at) { fail .Already } }
+            let there = now.find { s => s.id == id }
+            match there {
+                // It needs a vote too, so the client has to ask again.
+                .None => (.Some(.Add { id, about: about(group, at) }), .Unsure),
+                .Some(s) => (if s.votes { .None } else { .Some(.Promote(id)) }, .Done),
+            }
+        },
+        .Out(id) => if now.any({ s => s.id == id }) { (.Some(.Remove(id)), .Done) } else { (.None, .Nothing) },
+    }
+}
+
+/// What the others need to know about a server: which group it's in, and its address.
+fn about(group: u64, at: std.sys.SocketAddr) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(group)
+    push_text(mut out, at.text())
+    out.into_vec()
+}
+
+priv fn read_about(bytes: [u8]) -> (u64, std.sys.SocketAddr) fails { std.Malformed } {
+    let r = std.bytes.Reader.new(bytes)
+    let group = number(mut r)?
+    let at = address(mut r)?
+    ended(r)?
+    (group, at)
+}
+
+/// The servers of a group. Only this program makes them, so all of them can be read.
+fn seats(members: Vec<raft.Member>) -> Vec<Seat> {
+    let out: Vec<Seat> = []
+    for m in members {
+        let known: Option<(u64, std.sys.SocketAddr)> = try { read_about(m.about)? }
+        if known is .Some((_, at)) { out.push(Seat { id: m.id, at, votes: m.votes }) }
+    }
+    out
+}
+
+/// Which group these are the servers of. A server that hasn't been added yet doesn't know any.
+fn group_in(members: Vec<raft.Member>) -> Option<u64> {
+    if members.is_empty() { return .None }
+    let known: Option<(u64, std.sys.SocketAddr)> = try { read_about(members[0].about)? }
+    if known is .Some((group, _)) { .Some(group) } else { .None }
+}
+
+/// A number that's the same for servers that begin a group with the same list. They keep it, however the
+/// group changes later.
+fn group_of(servers: Vec<std.sys.SocketAddr>) -> u64 {
+    let names = [a.text() for a in servers]
+    std.hash.wyhash(std.text.join(names, " "), 0)
+}
+
+pub fn Want.to_bytes(w: Want) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match w {
+        .In { id, at } => {
+            out.push_byte(0)
+            out.push_u64_le(id)
+            push_text(mut out, at.text())
+        },
+        .Out(id) => {
+            out.push_byte(1)
+            out.push_u64_le(id)
+        },
+    }
+    out
+}
+
+pub fn Want.from_bytes(bytes: [u8]) -> Want fails { std.Malformed } {
+    let r = std.bytes.Reader.new(bytes)
+    let w: Want = match r.u8() {
+        .Some(0) => .In { id: number(mut r)?, at: address(mut r)? },
+        .Some(1) => .Out(number(mut r)?),
+        _ => fail std.Malformed { at: r.pos() },
+    }
+    ended(r)?
+    w
+}
+
+fn push_seats(mut out: std.bytes.Bytes, seats: Vec<Seat>) {
+    out.push_u64_le(seats.len())
+    for s in seats {
+        out.push_u64_le(s.id)
+        push_text(mut out, s.at.text())
+        out.push_byte(if s.votes { 1 } else { 0 })
+    }
+}
+
+fn take_seats(mut r: std.bytes.Reader) -> Vec<Seat> fails { std.Malformed } {
+    let out: Vec<Seat> = []
+    for _ in 0..number(mut r)? {
+        let id = number(mut r)?
+        let at = address(mut r)?
+        let votes = match r.u8() { .Some(0) => false, .Some(1) => true, _ => fail std.Malformed { at: r.pos() } }
+        out.push(Seat { id, at, votes })
+    }
+    out
+}
+
+fn address(mut r: std.bytes.Reader) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.parse(text(mut r)?) ?? fail std.Malformed { at: r.pos() }
+}

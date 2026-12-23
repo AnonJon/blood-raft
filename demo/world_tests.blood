@@ -127,7 +127,8 @@ fn Call.look(mut c: Call) -> bool needs { Io } fails { std.sys.IoError } {
 linear struct Caller {
     /// One at most.
     call: Vec<Call> = Vec.new_linear<Call>(),
-    at: u64 = 0,
+    /// Which servers it knows, and whose turn it is.
+    who: Client,
     id: u64 = 0,
     /// Its request, in `ops`.
     op: Option<u64> = .None,
@@ -137,7 +138,15 @@ linear struct Caller {
 }
 
 struct World {
+    /// How many servers begin the group, and how many there are in all.
+    begin: u64,
     size: u64,
+    /// The ids of those that should be in the group, as far as that's settled.
+    there: Vec<u64>,
+    /// What's wanted of the group right now. It's asked for until it's so.
+    want: Option<Want> = .None,
+    added: u64 = 0,
+    removed: u64 = 0,
     moment: u64 = 0,
     ops: Vec<Op> = [],
     wrong: str = "",
@@ -151,10 +160,12 @@ struct World {
 
 fn moment(mut w: World) -> u64 { w.moment += 1; w.moment }
 
+/// For the server at `i`, counted from 0, if `size` servers begin the group.
 fn options(size: u64, i: u64, seed: u64) -> Options {
     Options {
         id: i + 1,
-        servers: [std.sys.SocketAddr.localhost(PORT + v.to_u16()) for v in 0..size],
+        at: std.sys.SocketAddr.localhost(PORT + i.to_u16()),
+        servers: [std.sys.SocketAddr.localhost(PORT + v.to_u16()) for v in 0..if i < size { size } else { 0 }],
         dir: "s",
         snapshot_bytes: 600,
         seed,
@@ -171,6 +182,43 @@ fn command(mut t: std.Tape, n: u64) -> Command {
         4 => .Delete(key),
         _ => .Add { key, by: 1 + t.pick(3).to_i64() },
     }
+}
+
+/// Picks what's wanted of the group next: a server that was never in it, or one less.
+fn World.want_more(mut w: World, mut t: std.Tape) {
+    let new = w.begin + w.added
+    if new < w.size && (w.there.len() == 1 || t.pick(2) == 0) {
+        w.added += 1
+        w.want = .Some(.In { id: new + 1, at: std.sys.SocketAddr.localhost(PORT + new.to_u16()) })
+    } else if w.there.len() > 1 {
+        w.want = .Some(.Out(w.there[t.pick(w.there.len())]))
+    }
+}
+
+/// Lets the one who adds and removes servers do their next bit.
+fn Caller.change(mut c: Caller, mut w: World, now: u64, more: bool, mut t: std.Tape) needs { Sim } {
+    let .Some(want) = w.want else {
+        if more && t.pick(20) == 1 { w.want_more(mut t) }
+        return
+    }
+    if c.call.is_empty_linear() {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_byte(CHANGE)
+        bytes.push_bytes(want.to_bytes())
+        if now >= c.hurry { c.start(now, bytes) }
+        return
+    }
+    let .Some(a) = c.answer(now) else { return }
+    match (a, want) {
+        (.Done, .In { id, .. }) => w.there.push(id),
+        // An earlier try may have done it.
+        (.Done | .Nothing, .Out(id)) => {
+            w.there.retain { x => x != id }
+            w.removed += 1
+        },
+        _ => { w.wrong = "$a for $want" },
+    }
+    w.want = .None
 }
 
 /// Lets a client do its next bit.
@@ -193,36 +241,36 @@ fn Caller.step(mut c: Caller, mut w: World, now: u64, mut t: std.Tape, most: u64
         let bytes = std.bytes.Bytes.new()
         bytes.push_byte(REQUEST)
         bytes.push_bytes(Request { id: c.id, command: w.ops[k].command.clone() }.to_bytes())
-        c.hurry = now + 2000 * MS
-        match try { Call.start(PORT + c.at.to_u16(), bytes)? } {
-            .Ok(call) => c.call.push(move call),
-            .Err(_) => c.next(w, now),
-        }
-        return
+        return c.start(now, bytes)
     }
-    let looked = try { c.call[0].look()? }
-    let whole = looked is .Ok(done) && done
-    if looked.is_ok() && !whole && now < c.hurry { return }
-    let a: Option<Answer> = if whole { again_answer(c.call[0].back.view_of()) } else { .None }
-    c.hang_up()
-    match a {
-        .Some(.Ask(.Some(server))) => {
-            c.at = server - 1
+    if c.answer(now) is .Some(told) {
+        w.ops[k].done = .Some((moment(mut w), told.clone()))
+        c.op = .None
+        c.hurry = 0
+    }
+}
+
+fn Caller.start(mut c: Caller, now: u64, bytes: std.bytes.Bytes) needs { Sim } {
+    c.hurry = now + 2000 * MS
+    match try { Call.start(c.who.servers[c.who.at].port(), bytes)? } {
+        .Ok(call) => c.call.push(move call),
+        .Err(_) => {
             c.hurry = now + 50 * MS
-        },
-        .Some(.Unsure) => { c.hurry = now + 50 * MS },
-        .Some(.Ask(.None)) | .None => c.next(w, now),
-        .Some(told) => {
-            w.ops[k].done = .Some((moment(mut w), told))
-            c.op = .None
-            c.hurry = 0
+            let _ = c.who.heed(.None)
         },
     }
 }
 
-fn Caller.next(mut c: Caller, w: World, now: u64) {
-    c.at = (c.at + 1) % w.size
+/// The answer to what the client waits for, once there's one that settles it. Until then, this sees to it
+/// that the right server is asked again.
+fn Caller.answer(mut c: Caller, now: u64) -> Option<Answer> needs { Sim } {
+    let looked = try { c.call[0].look()? }
+    let whole = looked is .Ok(done) && done
+    if looked.is_ok() && !whole && now < c.hurry { return .None }
+    let a: Option<Answer> = if whole { again_answer(c.call[0].back.view_of()) } else { .None }
+    c.hang_up()
     c.hurry = now + 50 * MS
+    if c.who.heed(a) { a } else { .None }
 }
 
 fn Caller.hang_up(mut c: Caller) needs { Io } {
@@ -248,7 +296,7 @@ fn Slot.step(mut s: Slot, mut w: World, i: u64, now: u64, chaos: Option<Rates>, 
     if s.server.is_empty_linear() {
         let start = if chaos is .Some(r) { t.pick(r.back) == 1 } else { true }
         if start {
-            match try { Server.open(options(w.size, i, t.draw<u64>()))? } {
+            match try { Server.open(options(w.begin, i, t.draw<u64>()))? } {
                 .Ok(server) => s.server.push(move server),
                 .Err(e) => { w.wrong = "server $i can't start: $e" },
             }
@@ -282,7 +330,10 @@ fn play(shelf: std.sync.Shared<std.sync.Mutex<Machines>>, mut w: World, r: Rates
         let slots = Vec.new_linear<Slot>()
         for _ in 0..size { slots.push(Slot {}) }
         let callers = Vec.new_linear<Caller>()
-        for c in 0..4 { callers.push(Caller { at: c % size }) }
+        // They only know those that begin the group.
+        let known = [std.sys.SocketAddr.localhost(PORT + i.to_u16()) for i in 0..w.begin]
+        for c in 0..4 { callers.push(Caller { who: Client { servers: known.clone(), at: c % w.begin } }) }
+        let changer = Caller { who: Client { servers: known } }
         let turns: u64 = 0
         let calm: u64 = 0
         // First trouble, then time to recover.
@@ -304,14 +355,16 @@ fn play(shelf: std.sync.Shared<std.sync.Mutex<Machines>>, mut w: World, r: Rates
                 slots[i].step(mut w, i, now, trouble, mut t)
             }
             for c in mut callers { c.step(mut w, now, mut t, if trouble.is_some() { 150 } else { 170 }) }
+            if size > w.begin { changer.change(mut w, now, trouble.is_some(), mut t) }
             std.sim.Env.advance(std.time.millis(10))
             turns += 1
             if turns < 2000 { continue }
             calm += 1
-            // Done once everything was answered, new requests too, and all servers hold the same.
-            if w.ops.len() == 170 && all_idle(callers) && all_same(slots) { break }
+            // Done once everything was answered, new requests too, and all servers of the group hold the same.
+            if w.ops.len() == 170 && all_idle(callers) && w.want.is_none() && all_same(w, slots) { break }
         }
         if calm >= 3000 && w.wrong == "" { w.wrong = "the group doesn't recover: ${w.ops.len()} requests" }
+        callers.push(move changer)
         callers.drain_with { move c =>
             c.hang_up()
             let Caller { call, .. } = move c
@@ -325,10 +378,13 @@ fn play(shelf: std.sync.Shared<std.sync.Mutex<Machines>>, mut w: World, r: Rates
 }
 
 /// Puts a group through trouble, then lets it recover. Returns what happened, and what went wrong.
-fn trial(mut t: std.Tape, size: u64) -> World {
+///
+/// `begin` servers begin the group, and up to `more` are added, and others removed.
+fn trial(mut t: std.Tape, begin: u64, more: u64) -> World {
+    let size = begin + more
     let shelf = std.sync.Shared.new_mutex<Machines>(Machines { cut: [false for _ in 0..64], disks: [std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }) for _ in 0..size] })
     defer std.sync.Shared.release_mutex(move shelf)
-    let w = World { size }
+    let w = World { begin, size, there: [i + 1 for i in 0..begin] }
     let r = Rates { crash: 100 + t.pick(1000), back: 2 + t.pick(100), cut: 50 + t.pick(500), repair: 20 + t.pick(300), hang: 100 + t.pick(1000), disk: 50 + t.pick(500) }
     provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         provide { std.sim.NetEnv, Pick(shelf), std.sys.SimFs } { play(shelf, mut w, r, mut t) }
@@ -351,22 +407,35 @@ fn all_idle(callers: Vec<Caller>) -> bool {
     idle
 }
 
-fn all_same(slots: Vec<Slot>) -> bool {
+/// Whether the servers that should be in the group are, and hold the same.
+fn all_same(w: World, slots: Vec<Slot>) -> bool {
     let first: Option<Vec<u8>> = .None
-    let same = true
-    slots.for_each { s =>
-        if s.server.is_empty_linear() { same = false } else {
-            let bytes = s.server[0].store.to_bytes().into_vec()
-            if first.is_none() { first = .Some(bytes) } else if first != .Some(bytes) { same = false }
-        }
+    for id in w.there {
+        let i = id - 1
+        if slots[i].server.is_empty_linear() { return false }
+        let s = slots[i].server[0].status()
+        let ids = [x.id for x in s.seats if x.votes]
+        ids.sort()
+        let right = w.there.clone()
+        right.sort()
+        if ids != right || s.seats.len() != ids.len() { return false }
+        let bytes = slots[i].server[0].store.to_bytes().into_vec()
+        if first.is_none() { first = .Some(bytes) } else if first != .Some(bytes) { return false }
     }
-    same
+    true
 }
 
 test "clients get right answers while servers crash, lose power, hang and get cut off" (seed: u64) {
     verify.property(seed: seed, trials: 50) { mut t =>
         let sizes: [u64; 3] = [3, 5, 1]
         let size = sizes[t.pick(3)]
-        trial(mut t, size).wrong == ""
+        trial(mut t, size, 0).wrong == ""
+    }
+}
+
+test "clients get right answers through all that while servers are added and removed" (seed: u64) {
+    verify.property(seed: seed, trials: 50) { mut t =>
+        let begin = 1 + t.pick(3)
+        trial(mut t, begin, 4).wrong == ""
     }
 }

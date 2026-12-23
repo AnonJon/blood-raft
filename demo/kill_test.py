@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs three real servers, and kills or freezes them at random while clients use them.
+"""Runs three real servers, and kills, freezes or replaces them at random while clients use them.
 
     blood build raft.demo.main --release -o raft-demo
     python3 demo/kill_test.py ./raft-demo [SECONDS]
@@ -11,9 +11,13 @@ import os, random, signal, subprocess, sys, tempfile, threading, time
 
 BINARY = os.path.abspath(sys.argv[1])
 SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 30
-PORTS = [int(p) for p in os.environ.get("PORTS", "7111,7112,7113").split(",")]
-SERVERS = ",".join(f"127.0.0.1:{p}" for p in PORTS)
+PORT = int(os.environ.get("PORT", "7110"))  # Server 1 gets the next one, and so on.
+BEGIN = 3
 CLIENTS = 6
+
+
+def address(i):
+    return f"127.0.0.1:{PORT + i}"
 
 
 class Server:
@@ -22,14 +26,24 @@ class Server:
         self.start()
 
     def start(self):
-        self.p = subprocess.Popen([BINARY, "serve", str(self.i), "--dir", self.dir, "--servers", SERVERS], stdout=self.log, stderr=self.log)
+        where = ["--servers", ",".join(address(i + 1) for i in range(BEGIN))] if self.i <= BEGIN else ["--at", address(self.i)]
+        self.p = subprocess.Popen([BINARY, "serve", str(self.i), "--dir", self.dir, *where], stdout=self.log, stderr=self.log)
 
     def send(self, s):
         self.p.send_signal(s)
 
+    def stop(self):
+        self.send(signal.SIGCONT)
+        self.p.kill()
+        self.p.wait()
+
+
+servers = []  # The ones in the group, and maybe one that's just being added or removed.
+in_use = threading.Lock()  # Whoever holds it can start or stop servers.
+
 
 def ask(*words):
-    r = subprocess.run([BINARY, *words, "--servers", SERVERS], capture_output=True, text=True)
+    r = subprocess.run([BINARY, *words, "--servers", ",".join(address(s.i) for s in list(servers))], capture_output=True, text=True)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
@@ -88,42 +102,74 @@ def makes_sense(ops):
     return False
 
 
+def replace(folder, until, problems, done):
+    """Adds a new server and takes an old one out, again and again."""
+    r = random.Random()
+    new = BEGIN
+    while time.time() < until - 3 and not problems:
+        new += 1
+        with in_use:
+            servers.append(Server(new, folder))
+        time.sleep(r.uniform(0, 0.5))
+        old = r.choice(servers[:-1])
+        for words in (["add-server", str(new), address(new)], ["remove-server", str(old.i)]):
+            # While servers are down, it can take several tries.
+            for _ in range(10):
+                code, _, err = ask(*words)
+                if code == 0 or "no answer" not in err and "too few" not in err and "another change" not in err and "caught up" not in err:
+                    break
+            # A try that got no answer may have done it.
+            if code and "isn't in the group" not in err:
+                problems.append(f"{words}: {err}")
+                return
+        with in_use:
+            servers.remove(old)
+            old.stop()
+        done.append(old.i)
+
+
 def main():
     r = random.Random()
     with tempfile.TemporaryDirectory() as folder:
-        servers = [Server(i + 1, folder) for i in range(3)]
+        servers.extend(Server(i + 1, folder) for i in range(BEGIN))
         try:
             ops, until = [], time.time() + SECONDS
             clients = [threading.Thread(target=client, args=(n, until, ops)) for n in range(CLIENTS)]
+            problems, replaced = [], []
+            clients.append(threading.Thread(target=replace, args=(folder, until, problems, replaced)))
             for c in clients:
                 c.start()
             kills = freezes = 0
             while time.time() < until - 3:
                 time.sleep(r.uniform(0.2, 2))
-                s = r.choice(servers)
-                if r.random() < 0.6:
-                    s.send(signal.SIGKILL)
-                    s.p.wait()
-                    kills += 1
-                    time.sleep(r.uniform(0, 1.5))
-                    s.start()
-                else:
-                    s.send(signal.SIGSTOP)
-                    freezes += 1
-                    time.sleep(r.uniform(0.1, 6 if r.random() < 0.3 else 1.5))
-                    s.send(signal.SIGCONT)
+                with in_use:
+                    s = r.choice(servers)
+                    if r.random() < 0.6:
+                        s.stop()
+                        kills += 1
+                        time.sleep(r.uniform(0, 1.5))
+                        s.start()
+                    else:
+                        s.send(signal.SIGSTOP)
+                        freezes += 1
+                        time.sleep(r.uniform(0.1, 6 if r.random() < 0.3 else 1.5))
+                        s.send(signal.SIGCONT)
             for c in clients:
                 c.join()
+            if problems:
+                sys.exit(problems[0])
             down = [s.i for s in servers if s.p.poll() is not None]
             # The last one to come back may still be catching up.
             for _ in range(20):
                 time.sleep(0.5)
-                states = [l.split(", ")[-2:] for l in ask("status")[1].split("\n")]
+                lines = ask("status")[1].split("\n")
+                states = [l.split(", ")[-2:] for l in lines]
                 if all(s == states[0] for s in states):
                     break
+            if len(lines) != len(servers) or any(f"server {s.i} at" not in l for s, l in zip(servers, lines)):
+                sys.exit(f"the group should be {[s.i for s in servers]}: {lines}")
             for s in servers:
-                s.send(signal.SIGKILL)
-                s.p.wait()
+                s.stop()
             # Everything again from what's on disk.
             before = {}
             for o in ops:
@@ -140,7 +186,7 @@ def main():
             wrong = [k for k, o in before.items() if not makes_sense(o)]
             unsure = sum(o[4] is None for o in ops)
             slowest = max(o[4] - o[3] for o in ops if o[4] is not None)
-            print(f"{len(ops)} requests on {len(before)} keys, {unsure} without an answer, slowest {slowest:.1f} s; {kills} kills, {freezes} freezes")
+            print(f"{len(ops)} requests on {len(before)} keys, {unsure} without an answer, slowest {slowest:.1f} s; {kills} kills, {freezes} freezes, {len(replaced)} replaced")
             if down:
                 sys.exit(f"servers stopped by themselves: {down}")
             if any(s != states[0] for s in states):
@@ -150,8 +196,7 @@ def main():
             print("all answers make sense, also after killing all servers at once")
         finally:
             for s in servers:
-                s.send(signal.SIGCONT)
-                s.p.kill()
+                s.stop()
 
 
 main()

@@ -6,9 +6,10 @@ namespace raft.demo
 pub struct NoAnswer {}
 
 pub struct Client {
+    /// One is enough, as long as it's up. The ones it knows of are added.
     pub servers: Vec<std.sys.SocketAddr>,
     /// Which of `servers` to try next, counted from 0. It stays on the one that answered last.
-    priv at: u64 = 0,
+    at: u64 = 0,
 }
 
 /// How long one server gets before the next one is tried.
@@ -23,20 +24,65 @@ pub fn Client.ask(mut c: Client, command: Command, within: std.time.Duration) ->
     let bytes = std.bytes.Bytes.new()
     bytes.push_byte(REQUEST)
     bytes.push_bytes(Request { id, command: command.clone() }.to_bytes())
+    c.repeat(bytes, within)?.0
+}
+
+/// Asks until the group is as wanted. A server that's being added first gets a copy of everything, so that
+/// can take a while.
+///
+/// If the answer is `Cant`, that was so until the time was up, except for `Used` and `Already`.
+pub fn Client.change(mut c: Client, w: Want, within: std.time.Duration) -> Answer needs { Io } fails { NoAnswer } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(CHANGE)
+    bytes.push_bytes(w.to_bytes())
+    let (a, again) = c.repeat(bytes, within)?
+    // It may be gone because of an earlier try that got no answer.
+    if a is .Nothing && again { .Done } else { a }
+}
+
+/// Sends the same thing until there's an answer that settles it. Also returns whether an earlier try may
+/// have done something.
+priv fn Client.repeat(mut c: Client, bytes: std.bytes.Bytes, within: std.time.Duration) -> (Answer, bool) needs { Io } fails { NoAnswer } {
     let until = std.sys.Clock.now() + within.ns.to_u64()
+    let again = false
+    let last: Option<Answer> = .None
     loop {
         let now = std.sys.Clock.now()
-        if now >= until { fail NoAnswer {} }
+        if now >= until { return (last ?? fail NoAnswer {}, again) }
         let got: Option<Answer> = try { Answer.from_bytes(exchange(c.servers[c.at], bytes, std.num.min(TRY, until - now))?)? }
-        match got {
-            .Some(.Ask(.Some(server))) if server <= c.servers.len() => { c.at = server - 1 },
-            .Some(.Unsure) => {},
-            .Some(.Ask(_)) | .None => { c.at = (c.at + 1) % c.servers.len() },
-            .Some(a) => return a,
-        }
+        if c.heed(got) && got is .Some(a) { return (a.clone(), again) }
+        if got is .None | .Some(.Unsure) { again = true }
+        if got is .Some(.Cant(_)) { last = got }
         std.sys.Clock.sleep(std.time.millis(50))
     }
 }
+
+/// Whether an answer, or none, settles it. If it doesn't, this decides which server is asked next.
+fn Client.heed(mut c: Client, got: Option<Answer>) -> bool {
+    match got {
+        .Some(.Ask(leader)) => {
+            c.learn(leader)
+            c.at = c.servers.find_index { a => a == leader } ?? 0
+            false
+        },
+        // These may be out of date too. So they all get their turn, and no two of them can send this client
+        // back and forth.
+        .Some(.Try(others)) => {
+            for a in others { c.learn(a) }
+            c.at = (c.at + 1) % c.servers.len()
+            false
+        },
+        .None => {
+            c.at = (c.at + 1) % c.servers.len()
+            false
+        },
+        .Some(.Unsure) => false,
+        .Some(.Cant(why)) => why == .Used || why == .Already,
+        .Some(_) => true,
+    }
+}
+
+priv fn Client.learn(mut c: Client, at: std.sys.SocketAddr) { if !c.servers.contains(at) { c.servers.push(at) } }
 
 /// How things stand as one server sees them, or `None` if it can't be reached.
 pub fn status_of(server: std.sys.SocketAddr) -> Option<Status> needs { Io } {

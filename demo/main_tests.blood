@@ -10,4 +10,17 @@ test "options can stand anywhere, and wrong ones are noticed" {
     assert b.words == ["status"] && b.dir.is_none()
     assert [s.port() for s in b.servers] == [7101, 7102, 7103]
     assert parsed(["get", "x", "--dir"]).is_none() && parsed(["--servers", "nowhere"]).is_none()
+    let c = parse(["serve", "4", "--at", "10.0.0.4:7101"])?
+    assert c.words == ["serve", "4"] && c.at == .Some(std.sys.SocketAddr.parse("10.0.0.4:7101")?) && b.at.is_none()
+    assert parsed(["serve", "4", "--at", "here"]).is_none() && parsed(["serve", "4", "--at"]).is_none()
+}
+
+test "whoever changes the group is told why it didn't work" {
+    let add: Want = .In { id: 4, at: std.sys.SocketAddr.localhost(7104) }
+    let all: Vec<raft.CantChange> = [.Used, .Already, .Behind, .TooFew, .TooEarly]
+    let told: Set<str> = Set.new<str>()
+    for why in all { let _ = told.insert(why_not(.Cant(why), add)) }
+    assert told.len() == 5 && !told.contains("no answer")
+    assert why_not(.Nothing, .Out(4)) == "server 4 isn't in the group"
+    assert group_text([Seat { id: 1, at: std.sys.SocketAddr.localhost(1), votes: true }, Seat { id: 4, at: std.sys.SocketAddr.localhost(4), votes: false }]) == "1, 4 (no vote yet)"
 }

@@ -61,13 +61,17 @@ fn random_command(mut t: std.Tape) -> Command {
 }
 
 fn random_answer(mut t: std.Tape) -> Answer {
-    match t.pick(7) {
+    match t.pick(8) {
         0 => .Value(random_text(mut t)),
         1 => .Nothing,
         2 => .Done,
         3 => .CantAdd,
-        4 => .Ask(.None),
-        5 => .Ask(.Some(1 + t.pick(9))),
+        4 => .Try([std.sys.SocketAddr.localhost(p.to_u16()) for p in 0..t.pick(4)]),
+        5 => .Ask(std.sys.SocketAddr.localhost(t.pick(65536).to_u16())),
+        6 => {
+            let why: [raft.CantChange; 7] = [.NotLeader(.None), .TooEarly, .Used, .Already, .NotAMember, .Behind, .TooFew]
+            .Cant(why[t.pick(7)])
+        },
         _ => .Unsure,
     }
 }

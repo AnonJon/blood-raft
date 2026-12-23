@@ -15,7 +15,11 @@ fn close_all(move servers: Vec<Server>) needs { Io, std.sys.Fs } { servers.drain
 
 /// What comes back for `bytes` on a stream of its own, or `None` if the server refuses them.
 fn call(mut servers: Vec<Server>, bytes: [u8]) -> Option<Vec<u8>> needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error, std.sys.IoError } {
-    let c = Call.start(PORT, bytes)?
+    call_at(mut servers, PORT, bytes)?
+}
+
+fn call_at(mut servers: Vec<Server>, port: u16, bytes: [u8]) -> Option<Vec<u8>> needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error, std.sys.IoError } {
+    let c = Call.start(port, bytes)?
     defer Call.close(move c)
     for _ in 0..400 {
         let_pass(mut servers, 5)?
@@ -53,8 +57,11 @@ test "a server that gets garbage goes on, and answers others" (seed: u64) {
         let_pass(mut servers, 1500)?
         let t = std.tape.fresh(seed)
         for n in 0..300 {
-            let good = [request(.Set { key: "k", value: "v" }).into_vec(), hello(alone(1)), [STATUS]]
-            let bytes = good[t.pick(3)].clone()
+            let change = std.bytes.Bytes.new()
+            change.push_byte(CHANGE)
+            change.push_bytes(Want.In { id: 2, at: home(1) }.to_bytes())
+            let good = [request(.Set { key: "k", value: "v" }).into_vec(), hello(alone(1)), [STATUS], change.into_vec()]
+            let bytes = good[t.pick(4)].clone()
             // Something right that got changed, cut short or made longer, on a stream or straight on the socket.
             for _ in 0..t.pick(4) { let at = t.pick(bytes.len()); bytes[at] = t.pick(256).to_u8() }
             if t.pick(3) == 0 { bytes = std.slice.to_vec<u8>(bytes.view_of()[..t.pick(bytes.len())]) }
@@ -79,6 +86,7 @@ fn hello(o: Options) -> Vec<u8> {
     let bytes = std.bytes.Bytes.new()
     bytes.push_byte(MESSAGES)
     bytes.push_u64_le(group_of(o.servers))
+    bytes.push_u64_le(2)
     let m = raft.Message { from: 2, to: 1, term: 1, body: .Vote(true) }.to_bytes()
     bytes.push_u64_le(m.len())
     bytes.push_bytes(m)
@@ -112,9 +120,19 @@ test "a connection that breaks the rules is closed at once" {
             let bytes = std.bytes.Bytes.new()
             bytes.push_byte(MESSAGES)
             bytes.push_u64_le(group_of(alone(1).servers))
+            bytes.push_u64_le(2)
             bytes.push_u64_le(len)
             bytes.push_str("...")
             let _ = s.write(s.open()?, bytes)?
+            raw.push(std.slice.to_vec<u8>(s.outgoing()))
+        }
+        // Two streams for messages, and one that ends.
+        for two in [true, false] {
+            let s = yamux.Session.client()
+            let bytes = hello(alone(1))
+            let first = s.open()?
+            let _ = s.write(first, bytes)?
+            if two { let _ = s.write(s.open()?, bytes)? } else { s.finish(first)? }
             raw.push(std.slice.to_vec<u8>(s.outgoing()))
         }
         for bytes in raw {
@@ -284,7 +302,7 @@ test "messages arrive whole and in order, however the connection cuts them up" (
         std.sys.Net.set_nonblocking(listener, true)?
         let poller = std.sys.Poll.open()?
         defer close_poller(mut poller)
-        let a = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 1, mut poller)?
+        let a = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 2, 1, mut poller)?
         defer Link.close(move a, mut poller)
         std.sim.Env.advance(std.time.millis(5))
         let fd = std.sys.Net.accept(listener)?
@@ -301,11 +319,11 @@ test "messages arrive whole and in order, however the connection cuts them up" (
             let now = std.sys.Clock.now()
             a.push(mut poller, now)
             b.push(mut poller, now)
-            for x in b.pull(7) {
+            for x in b.pull(.Some(7)) {
                 assert x is .Message(m) && m.term == came && m.body is .Snapshot { data, .. } && data.len() == came % 700
                 came += 1
             }
-            assert a.pull(7).is_empty() && !a.dead && !b.dead
+            assert a.pull(.Some(7)).is_empty() && !a.dead && !b.dead
             if sent == 2000 || a.waiting() > 0 { std.sim.Env.advance(std.time.millis(1)) }
         }
         assert came == 2000
@@ -315,7 +333,7 @@ test "messages arrive whole and in order, however the connection cuts them up" (
             if a.dead { break }
             b.push(mut poller, std.sys.Clock.now())
             std.sim.Env.advance(std.time.millis(1))
-            let _ = a.pull(7)
+            let _ = a.pull(.Some(7))
         }
         assert a.dead
     } }
@@ -328,14 +346,14 @@ test "dialing ends after a while, and a full socket is waited for" {
         let poller = std.sys.Poll.open()?
         defer close_poller(mut poller)
         std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 60000 * MS })
-        let slow = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 1, mut poller)?
+        let slow = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 2, 1, mut poller)?
         defer Link.close(move slow, mut poller)
         slow.push(mut poller, 900 * MS)
         assert !slow.dead
         slow.push(mut poller, 1100 * MS)
         assert slow.dead
         std.sim.Env.set_net_faults(std.sim.NetFaults {})
-        let full = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 2, mut poller)?
+        let full = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 2, 2, mut poller)?
         defer Link.close(move full, mut poller)
         full.push(mut poller, 0)
         assert full.waiting() == 0 && !full.watching.contains(.Writable)
@@ -388,7 +406,7 @@ test "what waits for a server that takes nothing doesn't grow forever" {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let poller = std.sys.Poll.open()?
-        let l = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 0, 1, mut poller)?
+        let l = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 0, 2, 1, mut poller)?
         let data: Vec<u8> = [7 for _ in 0..1000000]
         for _ in 0..50 {
             l.send(raft.Message { from: 2, to: 1, term: 1, body: .Snapshot { place: raft.Place {}, members: raft.Members {}, at: 0, data: data.clone(), last: false } })
@@ -413,7 +431,7 @@ test "servers on real sockets and a real disk elect a leader" {
         }
         let servers = Vec.new_linear<Server>()
         defer close_all(move servers)
-        for id in 1..4 { servers.push(Server.open(Options { id, servers: [std.sys.SocketAddr.localhost(p) for p in ports], dir: "${dir.path()}/$id" })?) }
+        for id in 1..4 { servers.push(Server.open(Options { id, at: std.sys.SocketAddr.localhost(ports[id - 1]), servers: [std.sys.SocketAddr.localhost(p) for p in ports], dir: "${dir.path()}/$id" })?) }
         let until = std.sys.Clock.now() + 10000 * MS
         let agreed = false
         while !agreed && std.sys.Clock.now() < until {

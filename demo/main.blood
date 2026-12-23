@@ -1,6 +1,9 @@
 namespace raft.demo
 
 priv const USAGE: str = "usage: raft-demo serve ID [--dir FOLDER]    run server 1, 2 or 3
+       raft-demo serve ID --at ADDRESS      run a new server, which `add-server` can then add
+       raft-demo add-server ID ADDRESS      add a server that runs. Its ID has to be a new one
+       raft-demo remove-server ID           take a server out for good
        raft-demo status                     what each server is doing
        raft-demo set KEY VALUE
        raft-demo get KEY
@@ -8,8 +11,10 @@ priv const USAGE: str = "usage: raft-demo serve ID [--dir FOLDER]    run server 
        raft-demo add KEY NUMBER             add to a number
        raft-demo count                      add 1 to `count` again and again, and show how long it takes
 
---servers ADDRESS,ADDRESS,...  goes with any of them, and has to be the same for all. It's
-                               127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103 if you leave it out."
+--servers ADDRESS,ADDRESS,...  goes with any of them. For `serve`, it's the servers that begin the
+                               group, and has to be the same for all of those. For the others, one
+                               that's up is enough. If you leave it out, it's
+                               127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103."
 
 /// Why the program stops.
 @derive(Eq, Show)
@@ -17,30 +22,40 @@ struct Stop { why: str }
 
 /// How long a client keeps trying.
 priv const PATIENCE: std.time.Duration = std.time.Duration { ns: 10000000000 }
+/// The same for adding a server, which first has to get everything.
+priv const MORE_PATIENCE: std.time.Duration = std.time.Duration { ns: 30000000000 }
 
-struct Args { words: Vec<str> = [], servers: Vec<std.sys.SocketAddr>, dir: Option<str> = .None }
+struct Args { words: Vec<str> = [], servers: Vec<std.sys.SocketAddr>, dir: Option<str> = .None, at: Option<std.sys.SocketAddr> = .None }
 
 fn parse(given: Vec<str>) -> Args fails { Stop } {
     let ports: [u16; 3] = [7101, 7102, 7103]
     let a = Args { servers: [std.sys.SocketAddr.localhost(p) for p in ports] }
     let i: u64 = 0
     while i < given.len() {
-        let option = given[i] == "--servers" || given[i] == "--dir"
+        let option = given[i] == "--servers" || given[i] == "--dir" || given[i] == "--at"
         if !option {
             a.words.push(given[i].clone())
             i += 1
             continue
         }
         if i + 1 == given.len() { fail Stop { why: "${given[i]} needs something after it" } }
-        if given[i] == "--dir" { a.dir = .Some(given[i + 1].clone()) } else {
+        if given[i] == "--dir" { a.dir = .Some(given[i + 1].clone()) } else if given[i] == "--at" { a.at = .Some(parse_address(given[i + 1])?) } else {
             a.servers = []
-            for text in given[i + 1].split(",") {
-                a.servers.push(std.sys.SocketAddr.parse(text) ?? fail Stop { why: "$text isn't an address like 127.0.0.1:7101" })
-            }
+            for text in given[i + 1].split(",") { a.servers.push(parse_address(text)?) }
         }
         i += 2
     }
     a
+}
+
+priv fn parse_address(text: str) -> std.sys.SocketAddr fails { Stop } {
+    std.sys.SocketAddr.parse(text) ?? fail Stop { why: "$text isn't an address like 127.0.0.1:7101" }
+}
+
+priv fn parse_id(text: str) -> u64 fails { Stop } {
+    let id = std.num.parse_u64(text) ?? 0
+    if id == 0 { fail Stop { why: "$text isn't the number of a server" } }
+    id
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, Io } {
@@ -57,10 +72,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
 fn run(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Io } fails { Stop } {
     let words = a.words.len()
     let verb = if words > 0 { a.words[0].clone() } else { "" }
-    if verb == "serve" && words == 2 { return serve(std.num.parse_u64(a.words[1]) ?? 0, a)? }
+    if verb == "serve" && words == 2 { return serve(parse_id(a.words[1])?, a)? }
     if verb == "status" && words == 1 { return show_status(a.servers)? }
     let client = Client { servers: a.servers.clone() }
     if verb == "count" && words == 1 { return count(mut client)? }
+    if verb == "add-server" && words == 3 { return change(mut client, .In { id: parse_id(a.words[1])?, at: parse_address(a.words[2])? })? }
+    if verb == "remove-server" && words == 2 { return change(mut client, .Out(parse_id(a.words[1])?))? }
     let command: Command = if verb == "get" && words == 2 {
         .Get(a.words[1].clone())
     } else if verb == "set" && words == 3 {
@@ -80,7 +97,25 @@ fn run(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Io } fails { 
         .Done => say("ok")?,
         .Nothing => fail Stop { why: "there's no ${a.words[1]}" },
         .CantAdd => fail Stop { why: "${a.words[1]} isn't a whole number, or it got too large" },
-        .Ask(_) | .Unsure => fail Stop { why: "no answer" },
+        .Ask(_) | .Try(_) | .Unsure | .Cant(_) => fail Stop { why: "no answer" },
+    }
+}
+
+fn change(mut c: Client, w: Want) needs { std.sys.Stdio, Io } fails { Stop } {
+    let a = c.change(w, if w is .In { .. } { MORE_PATIENCE } else { PATIENCE }) ?? fail Stop { why: "no answer: it takes more than half of the servers. The change may still get made later" }
+    if a == .Done { return say("ok")? }
+    fail Stop { why: why_not(a, w) }
+}
+
+fn why_not(a: Answer, w: Want) -> str {
+    match (a, w) {
+        (.Nothing, .Out(id)) => "server $id isn't in the group",
+        (.Cant(.Used), .In { id, .. }) => "the group had a server $id before, or one with a higher number. Use a number that's higher than all of them",
+        (.Cant(.Already), _) => "a server in the group has that number or that address already",
+        (.Cant(.Behind), .In { id, at }) => "server $id is in the group now, but it hasn't caught up, so it has no vote yet. Make sure it runs at ${at.text()}, and run this again",
+        (.Cant(.TooFew), _) => "too few of the servers that would then have a vote are up, or there would be none left",
+        (.Cant(.TooEarly), _) => "the group hasn't finished another change yet. Try again",
+        _ => "no answer",
     }
 }
 
@@ -93,22 +128,34 @@ fn say(line: str) needs { std.sys.Stdio } fails { Stop } { std.sys.Stdio.write_o
 
 fn serve(id: u64, a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Io } fails { Stop } {
     let dir = a.dir.clone() ?? "raft-demo-$id"
-    let s = try { Server.open(Options { id, servers: a.servers.clone(), dir: dir.clone(), seed: random() ?? 0 })? } catch { e => fail Stop { why: "server $id can't start: ${explain(e, dir)}" } }
+    let new = a.at.is_some()
+    if !new && id > a.servers.len() { fail Stop { why: "there are only ${a.servers.len()} servers to begin with. A new one needs --at ADDRESS" } }
+    let at = a.at ?? a.servers[id - 1]
+    let s = try { Server.open(Options { id, at, servers: if new { [] } else { a.servers.clone() }, dir: dir.clone(), seed: random() ?? 0 })? } catch { e => fail Stop { why: "server $id can't start: ${explain(e, dir)}" } }
     defer Server.close(move s)
     let status = s.status()
-    say("server $id: up at ${a.servers[id - 1].text()}, keeps its data in $dir")?
+    say("server $id: up at ${at.text()}, keeps its data in $dir")?
+    if new && status.seats.is_empty() { say("server $id: waits to be added to a group")? }
     let warned = false
     while true {
         try { s.turn(std.time.seconds(1))? } catch { e => fail Stop { why: "server $id stops: ${explain(e, dir)}" } }
         let now = s.status()
         if now.leader != status.leader || (now.leader.is_some() && now.term != status.term) { say("server $id: ${doing(now)}")? }
+        if now.seats != status.seats {
+            say("server $id: the group is now ${group_text(now.seats)}")?
+            if is_in(status) && !is_in(now) { say("server $id: isn't needed anymore, so it can be stopped")? }
+        }
         status = now
         if s.met_stranger() && !warned {
             warned = true
-            say("server $id: another server has a different list of servers, so it's ignored")?
+            say("server $id: a server from another group called, so it's ignored")?
         }
     }
 }
+
+fn is_in(s: Status) -> bool { s.seats.any { x => x.id == s.id } }
+
+fn group_text(seats: Vec<Seat>) -> str { std.text.join(["${x.id}${if x.votes { "" } else { " (no vote yet)" }}" for x in seats], ", ") }
 
 fn explain(e: Error, dir: str) -> str {
     match e {
@@ -119,6 +166,7 @@ fn explain(e: Error, dir: str) -> str {
         .Disk(.Unsure) => "an earlier save failed",
         .Disk(.Io(kind)) => "$dir: ${kind_text(kind)}",
         .Io(kind) => "its address: ${kind_text(kind)}",
+        .Moved(from) => "the group knows it at ${from.text()}. To move it, remove it and add a new one",
         .Config(.NotAVoter) => "it isn't in the list of servers",
         .Config(.Repeated(_)) | .Config(.Ticks) => "its settings are wrong",
         .Config(.Entries) | .Snapshot => "what's in $dir doesn't fit together",
@@ -141,19 +189,36 @@ fn doing(s: Status) -> str {
     match s.leader {
         .Some(id) if id == s.id => "leads, in term ${s.term}",
         .Some(id) => "follows server $id, in term ${s.term}",
+        .None if s.seats.is_empty() => "waits to be added to a group",
         .None => "looks for a leader",
     }
 }
 
+/// Shows every server of the group, also those that weren't asked for, and what was asked for besides.
 fn show_status(servers: Vec<std.sys.SocketAddr>) needs { std.sys.Stdio, Io } fails { Stop } {
+    let asked = [status_of(at) for at in servers]
+    let (seats, upto): (Vec<Seat>, u64) = ([], 0)
+    for a in asked { if a is .Some(s) && !s.seats.is_empty() && (seats.is_empty() || s.applied > upto) {
+        seats = s.seats.clone()
+        upto = s.applied
+    } }
+    for x in seats {
+        let i = servers.find_index { at => at == x.at }
+        let there = if i is .Some(k) { asked[k].clone() } else { status_of(x.at) }
+        let text = if there is .Some(s) && s.id == x.id { "${if x.votes { "" } else { "has no vote yet, " }}${describe(s)}" } else { "can't be reached" }
+        say("server ${x.id} at ${x.at.text()}: $text")?
+    }
     for i in 0..servers.len() {
-        let text = match status_of(servers[i]) {
-            .Some(s) => "${doing(s)}, entries: ${s.applied}, keys: ${s.keys}",
-            .None => "can't be reached",
-        }
-        say("server ${i + 1} at ${servers[i].text()}: $text")?
+        if seats.any({ x => x.at == servers[i] }) { continue }
+        say(match asked[i] {
+            .Some(s) if s.seats.is_empty() => "server ${s.id} at ${servers[i].text()}: ${doing(s)}",
+            .Some(s) => "server ${s.id} at ${servers[i].text()}: isn't in the group anymore",
+            .None => "${servers[i].text()}: can't be reached",
+        })?
     }
 }
+
+fn describe(s: Status) -> str { "${doing(s)}, entries: ${s.applied}, keys: ${s.keys}" }
 
 fn count(mut c: Client) needs { std.sys.Stdio, std.sys.Random, Io } fails { Stop } {
     while true {

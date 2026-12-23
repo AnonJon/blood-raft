@@ -166,7 +166,7 @@ pub enum Change {
     Remove { id: u64 },
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum CantChange {
     NotLeader { leader: Option<u64> },
     /// The last change isn't committed yet, or this leader has only just been elected. Try again soon.

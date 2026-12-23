@@ -28,24 +28,33 @@ priv const SILENT: u64 = 4000 * MS
 
 /// What the first byte of a stream says about the rest.
 ///
-/// After this one come the group's fingerprint and then messages, each with its length before it.
+/// After this one come the number of the group, the id of the server that sends this, and then messages,
+/// each with its length before it. Messages come back in the same way, but without what's before them.
 const MESSAGES: u8 = 1
 /// After this one comes a [[Request]]. The answer comes back on the same stream.
 const REQUEST: u8 = 2
 /// This is all there is. A [[Status]] comes back.
 const STATUS: u8 = 3
+/// After this one comes a [[Want]], and an [[Answer]] comes back.
+const CHANGE: u8 = 4
 
 /// Something that arrived.
 enum Arrival {
     Message { m: raft.Message },
     Request { stream: u32, r: Request },
     Status { stream: u32 },
-    /// Another server was started with other servers in its list.
+    Change { stream: u32, w: Want },
+    /// A server from another group has called.
     OtherGroup,
 }
 
 /// What arrived on a stream and wasn't used yet.
-struct Inbox { stream: u32, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), greeted: bool = false }
+struct Inbox {
+    stream: u32,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Once it's known to be for messages: from which server, and of which group.
+    from: Option<(u64, u64)> = .None,
+}
 
 /// What has to go out on a stream.
 struct Outbox { stream: u32, bytes: std.bytes.Bytes, at: u64 = 0, last: bool }
@@ -54,8 +63,12 @@ linear struct Link {
     priv fd: std.os.Fd,
     /// Tells it apart from every other link the server ever had.
     key: u64,
-    /// Which server it was made to. `None` if it came from outside.
-    peer: Option<u64>,
+    /// Which server is at the other end, if it's one and has said so.
+    peer: Option<u64> = .None,
+    /// Whether this server made it.
+    ours: bool,
+    /// The stream for messages.
+    priv talk: Option<u32> = .None,
     priv dialing: bool,
     session: yamux.Session,
     watching: std.sys.Interest,
@@ -75,11 +88,11 @@ fn Link.accepted(move fd: std.os.Fd, key: u64, mut poller: std.sys.Poller) -> Li
     let watching = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poller, fd.borrow(), token(key), watching)?
     let session = yamux.Session.with_config(.Server, yamux.Config { max_streams: 64 })
-    Link { fd: move fd, key, peer: .None, dialing: false, session, watching, heard: std.sys.Clock.now() }
+    Link { fd: move fd, key, ours: false, dialing: false, session, watching, heard: std.sys.Clock.now() }
 }
 
-/// Starts to dial the server `peer`. Messages to it can be queued at once.
-fn Link.dial(peer: u64, addr: std.sys.SocketAddr, group: u64, key: u64, mut poller: std.sys.Poller) -> Link needs { Io } fails { std.sys.IoError } {
+/// Starts to dial the server `peer`, for the server `id`. Messages can be queued at once.
+fn Link.dial(peer: u64, addr: std.sys.SocketAddr, group: u64, id: u64, key: u64, mut poller: std.sys.Poller) -> Link needs { Io } fails { std.sys.IoError } {
     let (fd, dialing) = match std.sys.Net.connect_start(addr)? {
         .Connected { fd } => (move fd, false),
         .InProgress { fd } => (move fd, true),
@@ -92,8 +105,10 @@ fn Link.dial(peer: u64, addr: std.sys.SocketAddr, group: u64, key: u64, mut poll
     let hello = std.bytes.Bytes.new()
     hello.push_byte(MESSAGES)
     hello.push_u64_le(group)
+    hello.push_u64_le(id)
     let outboxes: Vec<Outbox> = [Outbox { stream, bytes: hello, last: false }]
-    Link { fd: move fd, key, peer: .Some(peer), dialing, session, watching, outboxes, heard: std.sys.Clock.now() }
+    let inboxes: Vec<Inbox> = [Inbox { stream, from: .Some((peer, group)) }]
+    Link { fd: move fd, key, peer: .Some(peer), ours: true, talk: .Some(stream), dialing, session, watching, inboxes, outboxes, heard: std.sys.Clock.now() }
 }
 
 fn Link.close(move l: Link, mut poller: std.sys.Poller) needs { Io } {
@@ -104,11 +119,12 @@ fn Link.close(move l: Link, mut poller: std.sys.Poller) needs { Io } {
 
 /// Queues a message for the server at the other end, or drops it if that one takes too little.
 fn Link.send(mut l: Link, m: raft.Message) {
-    if l.outboxes.is_empty() { return }
+    let .Some(stream) = l.talk else { return }
+    let .Some(i) = l.outboxes.find_index { o => o.stream == stream } else { return }
     if l.waiting() > MAX_WAITING { return }
     let bytes = m.to_bytes()
-    l.outboxes[0].bytes.push_u64_le(bytes.len())
-    l.outboxes[0].bytes.push_bytes(bytes)
+    l.outboxes[i].bytes.push_u64_le(bytes.len())
+    l.outboxes[i].bytes.push_bytes(bytes)
 }
 
 /// How many bytes are waiting to be sent.
@@ -121,8 +137,9 @@ fn Link.waiting(l: Link) -> u64 {
 /// Queues the whole answer to a request.
 fn Link.reply(mut l: Link, stream: u32, move bytes: std.bytes.Bytes) { l.outboxes.push(Outbox { stream, bytes, last: true }) }
 
-/// Finishes dialing, and takes in what has arrived. Call it when the socket is ready.
-fn Link.pull(mut l: Link, group: u64) -> Vec<Arrival> needs { Io } {
+/// Finishes dialing, and takes in what has arrived. Call it when the socket is ready. A server that
+/// knows its `group` only listens to that one.
+fn Link.pull(mut l: Link, group: Option<u64>) -> Vec<Arrival> needs { Io } {
     let got: Vec<Arrival> = []
     if l.dialing {
         if (try std.sys.Net.connect_finish(l.fd)).is_err() { l.dead = true }
@@ -174,12 +191,12 @@ fn Link.refuse(mut l: Link, stream: u32) {
 }
 
 /// Reads what arrived on a stream, and the messages in it.
-priv fn Link.take(mut l: Link, stream: u32, group: u64, mut got: Vec<Arrival>) {
+priv fn Link.take(mut l: Link, stream: u32, group: Option<u64>, mut got: Vec<Arrival>) {
     let .Some(i) = l.inbox(stream) else { return }
     let _ = l.session.read(stream, mut l.inboxes[i].bytes, MAX_LEN) ?? 0
     let len = l.inboxes[i].bytes.len()
     if len == 0 { return }
-    if !l.inboxes[i].greeted && l.inboxes[i].bytes.view_of()[0] != MESSAGES {
+    if l.inboxes[i].from.is_none() && l.inboxes[i].bytes.view_of()[0] != MESSAGES {
         if len > MAX_COMMAND + 1 { l.refuse(stream) }
         return
     }
@@ -187,20 +204,31 @@ priv fn Link.take(mut l: Link, stream: u32, group: u64, mut got: Vec<Arrival>) {
         l.dead = true
         return
     } }
+    if l.inboxes[i].from is .Some((id, _)) && l.talk != .Some(stream) {
+        // One stream for messages is enough.
+        if l.talk.is_some() {
+            l.dead = true
+            return
+        }
+        l.peer = .Some(id)
+        l.talk = .Some(stream)
+        l.outboxes.push(Outbox { stream, bytes: std.bytes.Bytes.new(), last: false })
+    }
     if used > 0 { l.inboxes[i].bytes = std.bytes.Bytes.from_vec(std.slice.to_vec<u8>(l.inboxes[i].bytes.view_of()[used..])) }
 }
 
 /// Moves the whole messages to `got`, and returns how many bytes they were.
-priv fn Inbox.messages(mut b: Inbox, group: u64, mut got: Vec<Arrival>) -> u64 fails { std.Malformed } {
+priv fn Inbox.messages(mut b: Inbox, group: Option<u64>, mut got: Vec<Arrival>) -> u64 fails { std.Malformed } {
     let at: u64 = 0
-    if !b.greeted {
-        if b.bytes.len() < 9 { return 0 }
-        if std.bytes.load_u64_le(b.bytes, 1) != group {
-            got.push(.OtherGroup)
-            fail std.Malformed { at: 1 }
-        }
-        b.greeted = true
-        at = 9
+    if b.from.is_none() {
+        if b.bytes.len() < 17 { return 0 }
+        b.from = .Some((std.bytes.load_u64_le(b.bytes, 9), std.bytes.load_u64_le(b.bytes, 1)))
+        at = 17
+    }
+    // This server may have been added to a group since the last time.
+    if group is .Some(ours) && b.from is .Some((_, theirs)) && theirs != ours {
+        got.push(.OtherGroup)
+        fail std.Malformed { at: 1 }
     }
     while b.bytes.len() - at >= 8 {
         let len = std.bytes.load_u64_le(b.bytes, at)
@@ -216,11 +244,18 @@ priv fn Inbox.messages(mut b: Inbox, group: u64, mut got: Vec<Arrival>) -> u64 f
 priv fn Link.finished(mut l: Link, stream: u32, mut got: Vec<Arrival>) {
     let .Some(i) = l.inbox(stream) else { return }
     let b = l.inboxes[i].bytes.clone()
-    if l.inboxes[i].greeted || b.len() == 0 { return l.refuse(stream) }
+    if l.inboxes[i].from.is_some() {
+        l.dead = true
+        return
+    }
+    if b.len() == 0 { return l.refuse(stream) }
     let kind = b.view_of()[0]
     let r: Option<Request> = if kind == REQUEST { try { Request.from_bytes(b.view_of()[1..])? } } else { .None }
+    let w: Option<Want> = if kind == CHANGE { try { Want.from_bytes(b.view_of()[1..])? } } else { .None }
     if r is .Some(whole) {
         got.push(.Request { stream, r: whole.clone() })
+    } else if w is .Some(whole) {
+        got.push(.Change { stream, w: whole })
     } else if kind == STATUS && b.len() == 1 {
         got.push(.Status(stream))
     } else {
