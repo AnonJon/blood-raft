@@ -1,0 +1,9 @@
+/// `raft`: keeps the same list of entries on several servers, even while some of them crash or can't
+/// be reached.
+/// Pure Blood: `caps: []`, no FFI. It does no I/O and has no clock; the caller has both.
+Package {
+    name: "raft"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,2 @@
+/// `core` is `raft`. It has a folder of its own so that packages beside it can depend on it.
+Workspace { members: ["core"] }

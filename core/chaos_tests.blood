@@ -1,0 +1,200 @@
+/// Runs groups through random crashes, restarts, splits, and lost, late and repeated messages, while
+/// entries are being proposed.
+namespace raft
+
+struct Flying { due: u64, m: Message }
+
+struct Group {
+    trouble: Trouble,
+    nodes: Vec<Node>,
+    disks: Vec<Disk>,
+    up: Vec<bool>,
+    /// Servers can only talk to those with the same number here.
+    side: Vec<u64>,
+    flying: Vec<Flying> = [],
+    now: u64 = 0,
+    led: Vec<(u64, u64)> = [],
+    /// What has come out as committed anywhere, and how much of it each server has handed out.
+    agreed: Vec<Committed> = [],
+    handed: Vec<u64>,
+    proposed: u64 = 0,
+    /// Set to what went wrong, once something has.
+    wrong: str = "",
+}
+
+/// How much goes wrong. Things happen once in so many ticks, messages or saves.
+@derive(Copy)
+struct Trouble { crash: u64, back: u64, split: u64, lose: u64, delay: u64, slow_disk: u64, heartbeat: u64, batch: u64 }
+
+/// Some trials are mostly calm, so that entries get committed, and others hardly let anything through.
+fn trouble(mut t: std.Tape) -> Trouble {
+    Trouble {
+        crash: 20 + t.pick(200),
+        back: 2 + t.pick(30),
+        split: 20 + t.pick(200),
+        lose: 2 + t.pick(20),
+        delay: 1 + t.pick(1 + t.pick(25)),
+        slow_disk: 2 + t.pick(10),
+        heartbeat: 1 + t.pick(4),
+        batch: t.pick(10),
+    }
+}
+
+fn Group.config(g: Group, i: u64, seed: u64) -> Config {
+    Config { id: i + 1, voters: [v + 1 for v in 0..g.up.len()], seed, batch_bytes: g.trouble.batch, heartbeat_ticks: g.trouble.heartbeat }
+}
+
+fn group(size: u64, seed: u64, trouble: Trouble) -> Group {
+    let g = Group {
+        trouble,
+        nodes: [],
+        disks: [Disk { state: State {}, log: [] } for _ in 0..size],
+        handed: [0 for _ in 0..size],
+        up: [true for _ in 0..size],
+        side: [0 for _ in 0..size],
+    }
+    for i in 0..size { g.nodes.push(Node.build(g.config(i, seed), State {}, [])) }
+    g
+}
+
+/// Lets one tick pass. With `chaos`, anything that can go wrong may.
+fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
+    g.now += 1
+    let size = g.nodes.len()
+    let bad = g.trouble
+    if chaos {
+        if t.pick(bad.split) == 1 { for s in mut g.side { s = t.pick(2) } }
+        if t.pick(40) == 1 { for s in mut g.side { s = 0 } }
+        for i in 0..size {
+            if g.up[i] { if t.pick(bad.crash) == 1 { g.crash(i, mut t) } } else if t.pick(bad.back) == 1 { g.restart(i) }
+        }
+    }
+    let due: Vec<Message> = []
+    let later: Vec<Flying> = []
+    for f in g.flying { if f.due <= g.now { due.push(f.m.clone()) } else { later.push(Flying { due: f.due, m: f.m.clone() }) } }
+    g.flying = move later
+    for m in due { if g.up[m.to - 1] { g.nodes[m.to - 1].receive(m) } }
+    for i in 0..size {
+        if !g.up[i] { continue }
+        // Clocks that run at different speeds.
+        let ticks: u64 = if chaos { match t.pick(5) { 3 => 0, 4 => 2, _ => 1 } } else { 1 }
+        for _ in 0..ticks { g.nodes[i].tick() }
+        if t.pick(6) == 1 { g.propose(i) }
+        // A disk may be slow. Asking for messages meanwhile must do no harm.
+        if g.nodes[i].to_save() is .Some(u) && !(chaos && t.pick(bad.slow_disk) == 1) {
+            g.disks[i].write(u)
+            g.nodes[i].saved(u)
+        }
+        for m in g.nodes[i].take_messages() {
+            if g.side[i] != g.side[m.to - 1] || (chaos && t.pick(bad.lose) == 1) { continue }
+            g.flying.push(Flying { due: g.now + 1 + if chaos { t.pick(bad.delay) } else { 0 }, m: m.clone() })
+            if chaos && t.pick(10) == 1 { g.flying.push(Flying { due: g.now + 1 + t.pick(60), m: m.clone() }) }
+        }
+        let n = (g.nodes[i].term(), i + 1)
+        if g.nodes[i].role() == Role.Leader && !g.led.contains(n) {
+            for l in g.led { if l.0 == n.0 { g.wrong = "two leaders in a term" } }
+            g.led.push(n)
+        }
+        if g.nodes[i].leader() is .Some(l) && !g.led.contains((g.nodes[i].term(), l)) { g.wrong = "a leader that was never elected" }
+        g.hand_out(i)
+    }
+}
+
+fn Group.propose(mut g: Group, i: u64) {
+    if g.nodes[i].role() != Role.Leader { return }
+    g.proposed += 1
+    let text = "${g.proposed}"
+    let _ = try { g.nodes[i].propose(raw(text))? }
+}
+
+/// Checks what the server at `i` takes as committed against what the others took.
+fn Group.hand_out(mut g: Group, i: u64) {
+    for c in g.nodes[i].take_committed() {
+        let k = g.handed[i]
+        g.handed[i] += 1
+        if k == g.agreed.len() { g.agreed.push(c.clone()) } else if g.agreed[k] != c { g.wrong = "two entries in one place" }
+    }
+}
+
+/// Stops a server, perhaps halfway through saving.
+fn Group.crash(mut g: Group, i: u64, mut t: std.Tape) {
+    g.up[i] = false
+    let .Some(u) = g.nodes[i].to_save() else { return }
+    let done = t.pick(u.entries.len() + 2)
+    if done == 0 { return }
+    g.disks[i].write(Unsaved { state: u.state, keep: u.keep, entries: std.slice.to_vec<Entry>(u.entries[..done - 1]) })
+}
+
+fn Group.restart(mut g: Group, i: u64) {
+    g.up[i] = true
+    g.handed[i] = 0
+    let c = g.config(i, g.now)
+    match try { Node.new(c, g.disks[i].state, g.disks[i].log.clone())? } {
+        .Ok(n) => g.nodes[i] = n.clone(),
+        .Err(_) => g.wrong = "a server can't start with what it saved",
+    }
+}
+
+/// The one leader that every running server agrees on, if there is one.
+fn Group.leader(g: Group) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..g.nodes.len() {
+        if !g.up[i] { continue }
+        let .Some(l) = g.nodes[i].leader() else { return .None }
+        let here = (g.nodes[i].term(), l)
+        if found is .Some(f) && f != here { return .None }
+        found = .Some(here)
+    }
+    let .Some(f) = found else { return .None }
+    if g.up[f.1 - 1] && g.nodes[f.1 - 1].role() == Role.Leader { found } else { .None }
+}
+
+/// Puts a group through trouble, then lets it recover, and says what went wrong.
+fn trial(mut t: std.Tape) -> str {
+    let sizes: [u64; 5] = [3, 5, 7, 2, 4]
+    let g = group(sizes[t.pick(5)], t.draw<u64>(), trouble(mut t))
+    for _ in 0..400 { g.step(mut t, true) }
+    // Any fewer than half may stay down.
+    let down = t.pick((g.nodes.len() + 1) / 2)
+    for i in 0..g.nodes.len() {
+        g.side[i] = 0
+        if i < down { g.up[i] = false } else if !g.up[i] { g.restart(i) }
+    }
+    for _ in 0..400 { g.step(mut t, false) }
+    let leader = g.leader()
+    let before = g.agreed.len()
+    if leader.is_none() { return "no leader" }
+    for _ in 0..200 { g.step(mut t, false) }
+    if g.wrong != "" { return g.wrong }
+    if g.leader() != leader { return "the leader changed for no reason" }
+    if g.agreed.len() < before + 10 { return "nothing gets committed" }
+    for i in down..g.nodes.len() { if g.handed[i] + 10 < g.agreed.len() { return "a server lags behind" } }
+    ""
+}
+
+test "through random failures, no committed entry is lost or changed, and then the group recovers" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t => trial(mut t) == "" }
+}
+
+test "a group replaces a leader that's gone, and the old one follows when it's back" {
+    let t = std.tape.zeros()
+    let g = group(3, 7, trouble(mut t))
+    for _ in 0..100 { g.step(mut t, false) }
+    let first = g.leader() ?? (0, 0)
+    assert first.0 > 0
+    g.up[first.1 - 1] = false
+    for _ in 0..100 { g.step(mut t, false) }
+    let second = g.leader() ?? (0, 0)
+    assert second.0 > first.0 && second.1 != first.1
+    g.restart(first.1 - 1)
+    for _ in 0..100 { g.step(mut t, false) }
+    assert g.leader() == .Some(second)
+}
+
+test "half of a group can't elect a leader" {
+    let t = std.tape.zeros()
+    let g = group(4, 7, trouble(mut t))
+    g.side = [0, 0, 1, 1]
+    for _ in 0..500 { g.step(mut t, false) }
+    assert g.led.is_empty()
+}

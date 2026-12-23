@@ -1,0 +1,306 @@
+/// How entries get from the leader to the others, one rule at a time.
+namespace raft
+
+fn raw(text: str) -> Vec<u8> { std.slice.to_vec<u8>(text) }
+fn e(term: u64, text: str) -> Entry { Entry { term, data: .Some(raw(text)) } }
+/// What a new leader adds.
+fn first(term: u64) -> Entry { Entry { term, data: .None } }
+
+fn server(id: u64, term: u64, log: Vec<Entry>) -> Node {
+    Node.build(Config { id, voters: [1, 2, 3] }, State { term }, log.clone())
+}
+
+fn append(term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, committed: u64) -> Message {
+    Message { from: 1, to: 2, term, body: .Append { prev_index, prev_term, entries: entries.clone(), committed } }
+}
+
+/// Server 1, just elected by server 2, with its first messages sent.
+fn leader(term: u64, log: Vec<Entry>) -> Node {
+    let n = server(1, term - 1, log)
+    lead(mut n)
+    let _ = flush(mut n)
+    n
+}
+
+fn answer(mut n: Node, from: u64, body: Body) { n.receive(Message { from, to: n.id, term: n.term(), body: body.clone() }) }
+
+fn texts(mut n: Node) -> Vec<str> { [std.text.from_utf8_lossy(c.data) for c in n.take_committed()] }
+
+/// Passes messages between the servers until there are no more.
+fn talk(mut nodes: Vec<Node>) needs { std.test.Asserts } {
+    for _ in 0..100 {
+        let sent: Vec<Message> = []
+        for n in mut nodes { for m in flush(mut n) { sent.push(m.clone()) } }
+        if sent.is_empty() { return }
+        for m in sent { for n in mut nodes { if n.id == m.to { n.receive(m) } } }
+    }
+    std.test.fail_msg("they never stop talking")
+}
+
+test "only the leader takes proposals, and the others say who that is" {
+    let n = server(2, 1, [])
+    assert (try { n.propose(raw("x"))? }).err() == .Some(NotLeader { leader: .None })
+    n.receive(append(1, 0, 0, [], 0))
+    assert (try { n.propose(raw("x"))? }).err() == .Some(NotLeader { leader: .Some(1) })
+}
+
+test "every server gets the same entries in the same order" {
+    let nodes: Vec<Node> = [leader(1, []), server(2, 1, []), server(3, 1, [])]
+    nodes[0].tick()
+    talk(mut nodes)
+    for text in ["a", "b", "c"] { let _ = nodes[0].propose(raw(text))? }
+    let last = nodes[0].propose(raw("d"))?
+    assert last == Place { index: 5, term: 1 }
+    talk(mut nodes)
+    // The others hear that it's committed without waiting for a heartbeat.
+    for n in mut nodes { assert texts(mut n) == ["a", "b", "c", "d"] && texts(mut n).is_empty() }
+}
+
+test "an entry is committed once more than half have it on disk, the leader's own included" {
+    let n = leader(1, [])
+    let place = n.propose(raw("a"))?
+    // Two others can't have it before the leader sends it, but even so its own disk comes first.
+    let u = n.to_save() ?? only(State {})
+    answer(mut n, 2, .Appended(1))
+    assert n.committed == 1 && n.take_committed().is_empty()
+    n.saved(u)
+    assert n.committed == 1
+    answer(mut n, 2, .Appended(2))
+    assert n.take_committed() == [Committed { place, data: raw("a") }]
+}
+
+test "in a group of five, it takes three" {
+    let n = Node.build(Config { id: 1, voters: [5, 4, 3, 2, 1] }, State {}, [])
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    for from in 2..4 { answer(mut n, from, .Vote(true)) }
+    let _ = flush(mut n)
+    answer(mut n, 5, .Appended(1))
+    answer(mut n, 5, .Appended(1))
+    assert n.committed == 0
+    answer(mut n, 3, .Appended(1))
+    assert n.committed == 1
+}
+
+test "a server on its own commits what it saves" {
+    let n = Node.build(Config { id: 1, voters: [1] }, State {}, [])
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    let _ = n.propose(raw("a"))?
+    assert texts(mut n).is_empty()
+    assert flush(mut n).is_empty()
+    assert texts(mut n) == ["a"]
+}
+
+test "an earlier term's entry isn't committed until one from this term is" {
+    // However many have it, a server with a later entry could still win and replace it.
+    let n = leader(3, [e(1, "a")])
+    answer(mut n, 2, .Appended(1))
+    answer(mut n, 3, .Appended(1))
+    assert n.committed == 0
+    answer(mut n, 2, .Appended(2))
+    assert texts(mut n) == ["a"]
+}
+
+test "proposals that are made together go in one message" {
+    let n = leader(1, [])
+    answer(mut n, 2, .Appended(1))
+    let _ = flush(mut n)
+    for text in ["a", "b", "c"] { let _ = n.propose(raw(text))? }
+    // Server 3 hasn't answered yet, so it isn't sent more. Server 2 hasn't since it heard of the commit.
+    assert flush(mut n).is_empty()
+    answer(mut n, 2, .Appended(1))
+    assert flush(mut n) == [append(1, 1, 1, [e(1, "a"), e(1, "b"), e(1, "c")], 1)]
+    assert flush(mut n).is_empty()
+}
+
+test "a message holds up to `batch_bytes`, or one entry that's larger" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3], batch_bytes: 4 }, State {}, [])
+    lead(mut n)
+    for text in ["aa", "bb", "cccccc", "dd"] { let _ = n.propose(raw(text))? }
+    let sizes: Vec<u64> = []
+    for _ in 0..10 {
+        for m in flush(mut n) {
+            if m.to != 2 { continue }
+            if m.body is .Append { prev_index, entries, .. } {
+                if !entries.is_empty() { sizes.push(entries.len()) }
+                answer(mut n, 2, .Appended(prev_index + entries.len()))
+            }
+        }
+    }
+    // The first holds the leader's own entry, which has no data.
+    assert sizes == [3, 1, 1]
+}
+
+test "what gets lost is sent again with the next heartbeat" {
+    let n = leader(1, [])
+    let _ = n.propose(raw("a"))?
+    assert flush(mut n).is_empty()
+    n.tick()
+    let sent = flush(mut n)
+    assert sent.len() == 2 && sent[0] == append(1, 0, 0, [first(1), e(1, "a")], 0)
+}
+
+test "answers that come late or twice change nothing" {
+    let n = leader(1, [])
+    for text in ["a", "b"] { let _ = n.propose(raw(text))? }
+    answer(mut n, 2, .Appended(3))
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(1))
+    answer(mut n, 2, .Missing(0))
+    n.tick()
+    assert flush(mut n)[0] == append(1, 3, 1, [], 3)
+}
+
+test "a server that's missing entries is brought up to date" {
+    let log: Vec<Entry> = [e(1, "a"), e(1, "b"), e(2, "c")]
+    let nodes: Vec<Node> = [leader(3, log), server(2, 2, []), server(3, 2, [e(1, "a")])]
+    nodes[0].tick()
+    talk(mut nodes)
+    assert nodes[1].log == nodes[0].log && nodes[2].log == nodes[0].log
+    for n in mut nodes { assert texts(mut n) == ["a", "b", "c"] }
+}
+
+test "entries that were never committed are replaced by the leader's" {
+    let nodes: Vec<Node> = [
+        leader(4, [e(1, "a"), e(3, "x")]),
+        server(2, 3, [e(1, "a"), e(2, "p"), e(2, "q"), e(2, "r")]),
+        server(3, 3, [e(1, "a"), e(1, "b")]),
+    ]
+    nodes[0].tick()
+    talk(mut nodes)
+    for n in mut nodes { assert n.log == [e(1, "a"), e(3, "x"), first(4)] && texts(mut n) == ["a", "x"] }
+}
+
+test "a server says where to look, a whole term at a time" {
+    let n = server(2, 3, [e(1, "a"), e(2, "p"), e(2, "q"), e(2, "r")])
+    n.receive(append(3, 9, 3, [], 0))
+    n.receive(append(3, 4, 3, [], 0))
+    n.receive(append(3, 1, 3, [], 0))
+    assert bodies(flush(mut n)) == [(1, Body.Missing(4)), (1, Body.Missing(1)), (1, Body.Missing(0))]
+    assert n.log.len() == 4
+}
+
+test "an old message with fewer entries takes nothing away" {
+    let n = server(2, 1, [])
+    n.receive(append(1, 0, 0, [e(1, "a"), e(1, "b"), e(1, "c")], 2))
+    n.receive(append(1, 0, 0, [e(1, "a")], 1))
+    assert n.log.len() == 3 && n.committed == 2
+    assert bodies(flush(mut n)) == [(1, Body.Appended(3)), (1, Body.Appended(1))]
+}
+
+test "a server only takes as committed what it knows matches" {
+    // Its second entry isn't the leader's, and the leader only spoke of the first.
+    let n = server(2, 2, [e(1, "a"), e(1, "x")])
+    n.receive(append(2, 1, 1, [], 2))
+    assert n.committed == 1 && texts(mut n) == ["a"]
+}
+
+test "committed entries wait for this server's own disk" {
+    let n = server(2, 1, [])
+    n.receive(append(1, 0, 0, [e(1, "a")], 1))
+    assert n.committed == 1 && texts(mut n).is_empty()
+    let _ = flush(mut n)
+    assert texts(mut n) == ["a"]
+}
+
+fn votes_for(n: Node, last_index: u64, last_term: u64) -> bool {
+    let voter = n.clone()
+    voter.receive(Message { from: 1, to: 2, term: 9, body: .AskVote { last_index, last_term } })
+    voter.now.vote == .Some(1)
+}
+
+test "a server that could be missing entries gets no vote" {
+    let n = server(2, 5, [e(1, "a"), e(3, "b")])
+    assert !votes_for(n, 1, 3) && votes_for(n, 2, 3) && votes_for(n, 3, 3)
+    assert !votes_for(n, 9, 2) && votes_for(n, 1, 4)
+}
+
+test "a restarted server keeps its entries, and hands out the committed ones again" {
+    let n = server(2, 1, [e(1, "a"), e(1, "b")])
+    assert n.to_save().is_none() && texts(mut n).is_empty()
+    n.receive(append(1, 2, 1, [], 2))
+    assert texts(mut n) == ["a", "b"]
+}
+
+test "what to save says how much of the disk stays" {
+    let n = server(2, 2, [e(1, "a"), e(1, "x"), e(1, "y")])
+    n.receive(append(2, 1, 1, [e(2, "b")], 0))
+    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, keep: 1, entries: [e(2, "b")] })
+}
+
+test "a save that's been overtaken only counts for what's still the same" {
+    let n = server(2, 1, [])
+    n.receive(append(1, 0, 0, [e(1, "a"), e(1, "x"), e(1, "y")], 0))
+    let old = n.to_save() ?? only(State {})
+    n.receive(append(2, 1, 1, [e(2, "b"), e(2, "c"), e(2, "d")], 0))
+    n.saved(old)
+    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, keep: 1, entries: [e(2, "b"), e(2, "c"), e(2, "d")] })
+    assert n.take_messages().is_empty()
+    // And one whose kept part has changed counts for nothing.
+    let n = server(2, 1, [e(1, "a"), e(1, "x")])
+    n.receive(append(1, 2, 1, [e(1, "y")], 0))
+    let old = n.to_save() ?? only(State {})
+    n.receive(append(2, 1, 1, [e(2, "b"), e(2, "c")], 0))
+    n.saved(old)
+    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, keep: 1, entries: [e(2, "b"), e(2, "c")] })
+}
+
+fn refusal(term: u64, log: Vec<Entry>) -> Option<BadConfig> {
+    (try { Node.new(Config { id: 1, voters: [1] }, State { term }, log.clone())? }).err()
+}
+
+test "entries that can't belong with the state are refused" {
+    assert refusal(3, [e(1, "a"), e(1, "b"), e(3, "c")]).is_none()
+    assert refusal(2, [e(1, "a"), e(3, "b")]) == .Some(BadConfig.Entries)
+    assert refusal(3, [e(2, "a"), e(1, "b")]) == .Some(BadConfig.Entries)
+    assert refusal(3, [e(0, "a")]) == .Some(BadConfig.Entries)
+}
+
+test "half of a group isn't enough to commit" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4] }, State {}, [])
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    for from in 2..4 { answer(mut n, from, .Vote(true)) }
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(1))
+    assert n.committed == 0
+    answer(mut n, 3, .Appended(1))
+    assert n.committed == 1
+}
+
+test "what's committed stays so when a slower server answers" {
+    let n = leader(1, [])
+    let _ = n.propose(raw("a"))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    answer(mut n, 3, .Appended(1))
+    assert n.committed == 2
+}
+
+test "an entry that was proposed during a save isn't part of it" {
+    let n = Node.build(Config { id: 1, voters: [1] }, State {}, [])
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    let _ = n.propose(raw("a"))?
+    let u = n.to_save() ?? only(State {})
+    let _ = n.propose(raw("b"))?
+    n.saved(u)
+    assert n.committed == 2 && texts(mut n) == ["a"]
+}
+
+test "a new leader first tries what comes after its last entry" {
+    let n = server(1, 2, [e(1, "a"), e(2, "b")])
+    lead(mut n)
+    assert flush(mut n)[0] == append(3, 2, 2, [first(3)], 0)
+}
+
+test "a leader that stepped down sends no entries" {
+    let n = leader(1, [])
+    answer(mut n, 2, .Appended(1))
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(1))
+    answer(mut n, 3, .Appended(1))
+    n.receive(Message { from: 2, to: 1, term: 2, body: .Append { prev_index: 1, prev_term: 1, entries: [first(2)], committed: 0 } })
+    assert bodies(flush(mut n)) == [(2, Body.Appended(2))]
+}

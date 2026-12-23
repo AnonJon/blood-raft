@@ -1,0 +1,235 @@
+/// Runs three real [[Node]]s through every order of events there is, up to a limit.
+namespace raft
+
+/// The whole group, and every message ever sent. Messages are never taken away, so each may arrive
+/// at any moment, any number of times, or never.
+@derive(Eq, Hash)
+struct World {
+    nodes: Vec<Node>,
+    disks: Vec<Disk>,
+    sent: Vec<Message>,
+    /// Who led each term, as (term, server).
+    led: Vec<(u64, u64)>,
+    /// Everything that any server has taken as committed.
+    agreed: Vec<Entry>,
+    /// Set when a server took something else as committed.
+    split: bool = false,
+    used: Limits,
+}
+
+@derive(Eq, Hash)
+struct Disk { state: State, log: Vec<Entry> }
+
+/// Does to `d` what `u` asks.
+fn Disk.write(mut d: Disk, u: Unsaved) {
+    d.state = u.state
+    d.log.truncate(u.keep)
+    for e in u.entries { d.log.push(e.clone()) }
+}
+
+/// How often things may happen: the terms, the times a server stands for election, the crashes, and
+/// the proposals.
+@derive(Copy, Eq, Hash)
+struct Limits { terms: u64 = 0, stands: u64 = 0, crashes: u64 = 0, proposals: u64 = 0 }
+
+@derive(Eq, Hash, Show)
+enum Event {
+    /// The server's wait is over, and it stands for election.
+    Stand { at: u64 },
+    Propose { at: u64 },
+    Arrive { m: Message },
+    /// What the server has to save reaches its disk, so its messages can go out.
+    Save { at: u64 },
+    /// The server stops, and starts again with what is on its disk.
+    Crash { at: u64 },
+}
+
+/// `skip_save` plants a bug: messages go out, but nothing reaches the disk.
+struct EveryOrder { limits: Limits, start: Vec<Disk>, skip_save: bool = false }
+
+fn World.save(mut w: World, at: u64, skip: bool) {
+    if w.nodes[at].to_save() is .Some(u) {
+        if !skip { w.disks[at].write(u) }
+        w.nodes[at].saved(u)
+    }
+}
+
+/// Lets messages arrive at once where waiting couldn't show anything more: those that change nothing
+/// for their receiver, and those to a leader that go on leaving it the leader. A leader that knows
+/// more only sends more and commits more, and what it sent before is still there.
+fn World.answer_all(mut w: World) {
+    let more = true
+    while more {
+        more = false
+        let new: Vec<Message> = []
+        for m in w.sent {
+            let at = m.to - 1
+            // Of what others hear, only these are ever answered.
+            let was = w.nodes[at].role()
+            if was != Role.Leader && m.body is .Vote(_) | .Appended(_) | .Missing(_) | .Outdated { continue }
+            let n = w.nodes[at].clone()
+            n.receive(m)
+            let leads = was == Role.Leader && n.role() == Role.Leader
+            if leads { n.tick() }
+            let answers = n.take_messages()
+            settle(mut n)
+            if n != w.nodes[at] {
+                if !leads { continue }
+                w.nodes[at] = move n
+                more = true
+            }
+            for a in answers { if !w.sent.contains(a) { new.push(a.clone()) } }
+        }
+        for m in new { send(mut w.sent, m); more = true }
+    }
+}
+
+/// Drops what doesn't tell two states apart: how far along a wait is, since the model lets it end
+/// at any moment, and the order and number of messages that will all go out together.
+fn settle(mut n: Node) {
+    n.elapsed = 0
+    n.timeout = n.election_ticks
+    n.random = 0
+    let once: Vec<Message> = []
+    for m in n.outbox { send(mut once, m) }
+    n.outbox = move once
+}
+
+/// An entry with data goes in a message without the ones after it, so that they can arrive apart.
+fn start(i: u64, disk: Disk) -> Node {
+    let n = Node.build(Config { id: i + 1, voters: [1, 2, 3], batch_bytes: 0 }, disk.state, disk.log.clone())
+    settle(mut n)
+    n
+}
+
+/// Adds `m` to what was sent, in a fixed place: the order things were sent in changes nothing.
+fn send(mut sent: Vec<Message>, m: Message) {
+    let i: u64 = 0
+    while i < sent.len() && sent[i] < m { i += 1 }
+    if i < sent.len() && sent[i] == m { return }
+    let rest = std.slice.to_vec<Message>(sent[i..])
+    sent.truncate(i)
+    sent.push(m.clone())
+    for r in rest { sent.push(r.clone()) }
+}
+
+impl verify.Named<Event> for EveryOrder {
+    fn action_name(_m: EveryOrder, e: Event) -> str {
+        match e { .Stand(_) => "stand", .Propose(_) => "propose", .Arrive(_) => "arrive", .Save(_) => "save", .Crash(_) => "crash" }
+    }
+}
+
+impl verify.Model<World, Event> for EveryOrder {
+    fn init(m: EveryOrder, mut out: Vec<World>) {
+        out.push(World { nodes: [start(i, m.start[i]) for i in 0..3], disks: m.start.clone(), sent: [], led: [], agreed: [], used: Limits {} })
+    }
+
+    fn actions(m: EveryOrder, w: World, mut out: Vec<Event>) {
+        // Servers that start out the same can trade places, so the first to stand may as well be this one.
+        let alike = w.used.stands == 0 && m.start[0] == m.start[1] && m.start[1] == m.start[2]
+        for i in 0..3 {
+            let leads = w.nodes[i].role() == Role.Leader
+            if !leads && w.nodes[i].term() < m.limits.terms && w.used.stands < m.limits.stands && (i == 0 || !alike) { out.push(.Stand(i)) }
+            if leads && w.used.proposals < m.limits.proposals { out.push(.Propose(i)) }
+            if w.nodes[i].to_save().is_some() { out.push(.Save(i)) }
+            if w.used.crashes < m.limits.crashes { out.push(.Crash(i)) }
+        }
+        for s in w.sent { out.push(.Arrive(s.clone())) }
+    }
+
+    fn step(m: EveryOrder, w: World, e: Event) -> Option<World> {
+        let x = w.clone()
+        match e {
+            .Stand(at) => {
+                x.used.stands += 1
+                x.nodes[at].elapsed = x.nodes[at].timeout - 1
+                x.nodes[at].tick()
+            },
+            .Propose(at) => {
+                x.used.proposals += 1
+                let _ = try { x.nodes[at].propose([x.used.proposals.to_u8()])? }
+            },
+            .Arrive(sent) => x.nodes[sent.to - 1].receive(sent),
+            .Save(at) => {
+                x.save(at, m.skip_save)
+            },
+            .Crash(at) => {
+                x.used.crashes += 1
+                x.nodes[at] = start(at, x.disks[at])
+            },
+        }
+        // Whatever can be sent is sent at once, heartbeats too. That leaves nothing out, since a
+        // message may still arrive late or never. Without a crash to come, it's the same for saving:
+        // all that a slow disk does is to hold messages back.
+        for i in 0..3 {
+            if x.used.crashes == m.limits.crashes { while x.nodes[i].to_save().is_some() { x.save(i, m.skip_save) } }
+            if x.nodes[i].role() == Role.Leader { x.nodes[i].tick() }
+            for s in x.nodes[i].take_messages() { send(mut x.sent, s) }
+            settle(mut x.nodes[i])
+        }
+        x.answer_all()
+        for n in x.nodes {
+            if n.role() == Role.Leader && !x.led.contains((n.term(), n.id)) { x.led.push((n.term(), n.id)) }
+            for i in 0..n.committed {
+                if i == x.agreed.len() { x.agreed.push(n.log[i].clone()) } else if x.agreed[i] != n.log[i] { x.split = true }
+            }
+        }
+        x.led.sort()
+        if x == w { .None } else { .Some(x) }
+    }
+
+    fn check(_m: EveryOrder, w: World, mut broken: Vec<verify.FailureId>) {
+        for i in 1..w.led.len() {
+            if w.led[i].0 == w.led[i - 1].0 { broken.push(verify.FailureId.invariant("leader", .Custom("two in one term"))) }
+        }
+        if w.split { broken.push(verify.FailureId.invariant("entries", .Custom("two committed in one place"))) }
+        for a in w.nodes {
+            if a.leader() is .Some(l) && !w.led.contains((a.term(), l)) {
+                broken.push(verify.FailureId.invariant("leader", .Custom("believed, but never elected")))
+            }
+            for b in w.nodes {
+                // Where two servers have an entry from the same term, all before it is the same too.
+                let same = true
+                for i in 0..std.num.min(a.log.len(), b.log.len()) {
+                    if a.log[i].term == b.log[i].term && !(same && a.log[i] == b.log[i]) {
+                        broken.push(verify.FailureId.invariant("entries", .Custom("same place and term, but not the same")))
+                    }
+                    if a.log[i] != b.log[i] { same = false }
+                }
+            }
+        }
+    }
+}
+
+fn explore(move m: EveryOrder) -> verify.Proof<Event> {
+    verify.spec<EveryOrder, World, Event>(move m).try_explore(.{ name: "every order", max_states: .Some(3000000) }).verdict
+}
+
+fn empty() -> Vec<Disk> { [Disk { state: State {}, log: [] } for _ in 0..3] }
+
+test "no order of events loses or changes a committed entry: one term, with a proposal and a crash" {
+    // Anything short of all of them, such as running out of room, isn't `Proved`.
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1, proposals: 1 }, start: empty() }) is .Proved { .. }
+}
+
+test "no order of events loses or changes a committed entry: two terms" {
+    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2 }, start: empty() }) is .Proved { .. }
+}
+
+/// Server 1 led term 1, and server 3 led term 2. Neither got an entry across before both stopped.
+/// If server 1 leads next, then more than half can get its entry, and server 3 can still replace it.
+fn torn() -> Vec<Disk> {
+    [
+        Disk { state: State { term: 2 }, log: [Entry { term: 1, data: .Some([7]) }] },
+        Disk { state: State { term: 2, vote: .Some(3) }, log: [] },
+        Disk { state: State { term: 2, vote: .Some(3) }, log: [Entry { term: 2, data: .None }] },
+    ]
+}
+
+test "no order of events loses or changes a committed entry: servers that start out different" {
+    assert explore(EveryOrder { limits: Limits { terms: 4, stands: 2 }, start: torn() }) is .Proved { .. }
+}
+
+test "a server that doesn't save is caught" {
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1 }, start: empty(), skip_save: true }) is .Violated { .. }
+}

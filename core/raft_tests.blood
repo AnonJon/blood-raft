@@ -1,0 +1,227 @@
+namespace raft
+
+/// What a server with no entries sends.
+fn ask() -> Body { .AskVote { last_index: 0, last_term: 0 } }
+fn beat() -> Body { .Append { prev_index: 0, prev_term: 0, entries: [], committed: 0 } }
+
+/// A save without entries.
+fn only(state: State) -> Unsaved { Unsaved { state, keep: 0, entries: [] } }
+
+fn three(id: u64) -> Node { Node.build(Config { id, voters: [1, 2, 3] }, State {}, []) }
+
+/// Saves what there is to save, and returns what can then be sent.
+fn flush(mut n: Node) -> Vec<Message> {
+    while n.to_save() is .Some(u) { n.saved(u) }
+    n.take_messages()
+}
+
+fn bodies(sent: Vec<Message>) -> Vec<(u64, Body)> { [(m.to, m.body.clone()) for m in sent] }
+
+/// Ticks until the server stands for election, and returns how many that took.
+fn wait_out(mut n: Node) -> u64 {
+    let term = n.term()
+    let ticks: u64 = 0
+    while n.term() == term && ticks < 1000 { n.tick(); ticks += 1 }
+    ticks
+}
+
+fn lead(mut n: Node) {
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    n.receive(Message { from: 2, to: n.id, term: n.term(), body: .Vote(true) })
+}
+
+test "a config has to make sense" {
+    assert (try { Node.new(Config { id: 4, voters: [1, 2, 3] }, State {}, [])? }).err() == .Some(BadConfig.NotAVoter)
+    assert (try { Node.new(Config { id: 1, voters: [] }, State {}, [])? }).err() == .Some(BadConfig.NotAVoter)
+    assert (try { Node.new(Config { id: 1, voters: [1, 2, 3, 2] }, State {}, [])? }).err() == .Some(BadConfig.Repeated(2))
+    assert (try { Node.new(Config { id: 1, voters: [1], heartbeat_ticks: 0 }, State {}, [])? }).err() == .Some(BadConfig.Ticks)
+    assert (try { Node.new(Config { id: 1, voters: [1], heartbeat_ticks: 10 }, State {}, [])? }).err() == .Some(BadConfig.Ticks)
+    assert (try { Node.new(Config { id: 1, voters: [1], heartbeat_ticks: 9 }, State {}, [])? }).is_ok()
+}
+
+test "nothing is sent until what it relies on is saved" {
+    let n = three(1)
+    let _ = wait_out(mut n)
+    assert n.role() == Role.Candidate && n.to_save() == .Some(only(State { term: 1, vote: .Some(1) }))
+    assert n.take_messages().is_empty()
+    n.saved(only(State { term: 1, vote: .Some(1) }))
+    assert n.to_save().is_none()
+    assert bodies(n.take_messages()) == [(2, ask()), (3, ask())]
+    assert n.take_messages().is_empty()
+}
+
+test "a save that has been overtaken doesn't let messages out" {
+    let n = three(1)
+    let _ = wait_out(mut n)
+    let old = n.to_save() ?? only(State {})
+    n.receive(Message { from: 2, to: 1, term: 5, body: ask() })
+    n.saved(old)
+    assert n.to_save() == .Some(only(State { term: 5, vote: .Some(2) }))
+    assert n.take_messages().is_empty() && n.role() == Role.Follower
+}
+
+test "a server's own vote doesn't count until that very vote is saved" {
+    let n = Node.build(Config { id: 1, voters: [1] }, State {}, [])
+    let _ = wait_out(mut n)
+    let old = n.to_save() ?? only(State {})
+    let _ = wait_out(mut n)
+    n.saved(old)
+    assert n.role() == Role.Candidate && n.term() == 2
+    let _ = flush(mut n)
+    assert n.role() == Role.Leader
+}
+
+test "a server on its own leads once its vote is saved" {
+    let n = Node.build(Config { id: 1, voters: [1] }, State {}, [])
+    let _ = wait_out(mut n)
+    assert n.role() == Role.Candidate && n.leader().is_none()
+    assert flush(mut n).is_empty()
+    assert n.role() == Role.Leader && n.leader() == .Some(1)
+}
+
+test "one other vote of three is enough, and the leader says so at once" {
+    let n = three(1)
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    n.receive(Message { from: 2, to: 1, term: 1, body: .Vote(false) })
+    assert n.role() == Role.Candidate
+    n.receive(Message { from: 3, to: 1, term: 1, body: .Vote(true) })
+    assert n.role() == Role.Leader
+    let news = Body.Append { prev_index: 0, prev_term: 0, entries: [Entry { term: 1, data: .None }], committed: 0 }
+    assert bodies(flush(mut n)) == [(2, news.clone()), (3, news)]
+}
+
+test "the same vote twice counts once" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4, 5] }, State {}, [])
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    for _ in 0..5 { n.receive(Message { from: 2, to: 1, term: 1, body: .Vote(true) }) }
+    assert n.role() == Role.Candidate
+    n.receive(Message { from: 3, to: 1, term: 1, body: .Vote(true) })
+    assert n.role() == Role.Leader
+}
+
+test "a vote goes to the first who asks, and again if they ask again" {
+    let n = three(1)
+    for from in [2u64, 3, 2] { n.receive(Message { from, to: 1, term: 1, body: ask() }) }
+    assert bodies(flush(mut n)) == [(2, Body.Vote(true)), (3, Body.Vote(false)), (2, Body.Vote(true))]
+}
+
+test "a vote survives a restart" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3] }, State { term: 4, vote: .Some(3) }, [])
+    n.receive(Message { from: 2, to: 1, term: 4, body: ask() })
+    assert bodies(flush(mut n)) == [(2, Body.Vote(false))]
+}
+
+test "messages from strangers, from itself and for others are ignored" {
+    let n = three(1)
+    let before = n.clone()
+    n.receive(Message { from: 9, to: 1, term: 5, body: beat() })
+    n.receive(Message { from: 1, to: 1, term: 5, body: beat() })
+    n.receive(Message { from: 2, to: 3, term: 5, body: beat() })
+    assert n == before
+}
+
+test "a server that's behind is told so" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3] }, State { term: 5 }, [])
+    n.receive(Message { from: 2, to: 1, term: 4, body: beat() })
+    n.receive(Message { from: 3, to: 1, term: 4, body: ask() })
+    n.receive(Message { from: 3, to: 1, term: 4, body: .Vote(true) })
+    n.receive(Message { from: 3, to: 1, term: 4, body: .Outdated })
+    let sent = flush(mut n)
+    assert bodies(sent) == [(2, Body.Outdated), (3, Body.Vote(false))]
+    assert sent[0].term == 5 && sent[1].term == 5
+    assert n.leader().is_none()
+}
+
+test "a leader steps down when it hears of a later term" {
+    let n = three(1)
+    lead(mut n)
+    assert n.role() == Role.Leader
+    n.receive(Message { from: 3, to: 1, term: 2, body: .Outdated })
+    assert n.role() == Role.Follower && n.term() == 2 && n.leader().is_none()
+}
+
+test "a leader that steps down waits a full turn before it stands again" {
+    for seed in 0..50 {
+        let n = Node.build(Config { id: 1, voters: [1, 2, 3], heartbeat_ticks: 9, seed }, State {}, [])
+        lead(mut n)
+        for _ in 0..8 { n.tick() }
+        n.receive(Message { from: 3, to: 1, term: 2, body: .Outdated })
+        assert wait_out(mut n) >= 10
+    }
+}
+
+test "votes from an earlier term don't count in the next" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4, 5] }, State {}, [])
+    for term in 1..3 {
+        let _ = wait_out(mut n)
+        let _ = flush(mut n)
+        n.receive(Message { from: 1 + term, to: 1, term, body: .Vote(true) })
+        assert n.role() == Role.Candidate
+    }
+}
+
+test "a leader sends heartbeats as often as it was told to, and never stands" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3], heartbeat_ticks: 3 }, State {}, [])
+    let _ = wait_out(mut n)
+    for _ in 0..2 { n.tick() }
+    let _ = flush(mut n)
+    n.receive(Message { from: 2, to: 1, term: 1, body: .Vote(true) })
+    let _ = flush(mut n)
+    let beats: Vec<u64> = []
+    for i in 1..31 { n.tick(); if !flush(mut n).is_empty() { beats.push(i) } }
+    assert beats == [3, 6, 9, 12, 15, 18, 21, 24, 27, 30]
+    assert n.term() == 1
+}
+
+test "heartbeats and votes given keep a server from standing, but asking in vain doesn't" {
+    let n = three(1)
+    for _ in 0..20 {
+        for _ in 0..9 { n.tick() }
+        n.receive(Message { from: 2, to: 1, term: 1, body: beat() })
+    }
+    assert n.term() == 1 && n.leader() == .Some(2)
+    for _ in 0..9 { n.tick() }
+    n.receive(Message { from: 3, to: 1, term: 2, body: ask() })
+    for _ in 0..9 { n.tick() }
+    assert n.term() == 2
+    let asked: u64 = 0
+    while n.term() == 2 && asked < 100 {
+        n.receive(Message { from: 2, to: 1, term: 2, body: ask() })
+        n.tick()
+        asked += 1
+    }
+    assert asked <= 11
+}
+
+test "a candidate follows whoever won" {
+    let n = three(1)
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    n.receive(Message { from: 2, to: 1, term: 1, body: beat() })
+    assert n.role() == Role.Follower && n.leader() == .Some(2)
+    // A vote that comes late doesn't bring it back.
+    n.receive(Message { from: 3, to: 1, term: 1, body: .Vote(true) })
+    assert n.role() == Role.Follower
+}
+
+test "waits are random, within bounds, and differ between servers" {
+    let seen: Vec<u64> = []
+    let n = three(1)
+    for _ in 0..300 {
+        let w = wait_out(mut n)
+        assert w >= 10 && w < 20
+        if !seen.contains(w) { seen.push(w) }
+    }
+    assert seen.len() == 10
+    let (a, b) = (three(1), three(2))
+    let same: u64 = 0
+    for _ in 0..100 { if wait_out(mut a) == wait_out(mut b) { same += 1 } }
+    assert same < 30
+    let (c, d) = (three(1), Node.build(Config { id: 1, voters: [1, 2, 3], seed: 1 }, State {}, []))
+    same = 0
+    for _ in 0..100 { if wait_out(mut c) == wait_out(mut d) { same += 1 } }
+    assert same < 30
+}
