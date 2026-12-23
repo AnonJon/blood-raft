@@ -7,24 +7,32 @@ struct Flying { due: u64, m: Message }
 struct Group {
     trouble: Trouble,
     nodes: Vec<Node>,
-    disks: Vec<Disk>,
+    disks: Vec<Saved>,
     up: Vec<bool>,
     /// Servers can only talk to those with the same number here.
     side: Vec<u64>,
     flying: Vec<Flying> = [],
     now: u64 = 0,
     led: Vec<(u64, u64)> = [],
-    /// What has come out as committed anywhere, and how much of it each server has handed out.
-    agreed: Vec<Committed> = [],
-    handed: Vec<u64>,
+    /// What has come out as committed anywhere.
+    agreed: Vec<(Place, str)> = [],
+    /// What each server has made from it: here, how many of `agreed` it was given, and a hash of them.
+    made: Vec<Made>,
+    /// How often a server got another's snapshot.
+    caught_up: u64 = 0,
     proposed: u64 = 0,
     /// Set to what went wrong, once something has.
     wrong: str = "",
 }
 
+/// This is what goes in a snapshot, padded to some length.
+@derive(Copy, Eq)
+struct Made { count: u64 = 0, hash: u64 = 0 }
+
+fn Made.add(mut m: Made, text: str) { m = Made { count: m.count + 1, hash: std.hash.wyhash(text, m.hash) } }
+
 /// How much goes wrong. Things happen once in so many ticks, messages or saves.
-@derive(Copy)
-struct Trouble { crash: u64, back: u64, split: u64, lose: u64, delay: u64, slow_disk: u64, heartbeat: u64, batch: u64 }
+struct Trouble { crash: u64, back: u64, split: u64, lose: u64, delay: u64, slow_disk: u64, heartbeat: u64, batch: u64, snapshot: u64, padding: u64 }
 
 /// Some trials are mostly calm, so that entries get committed, and others hardly let anything through.
 fn trouble(mut t: std.Tape) -> Trouble {
@@ -36,24 +44,26 @@ fn trouble(mut t: std.Tape) -> Trouble {
         delay: 1 + t.pick(1 + t.pick(25)),
         slow_disk: 2 + t.pick(10),
         heartbeat: 1 + t.pick(4),
-        batch: t.pick(10),
+        batch: 10 + t.pick(60),
+        snapshot: 40 + t.pick(1000),
+        padding: t.pick(200),
     }
 }
 
 fn Group.config(g: Group, i: u64, seed: u64) -> Config {
-    Config { id: i + 1, voters: [v + 1 for v in 0..g.up.len()], seed, batch_bytes: g.trouble.batch, heartbeat_ticks: g.trouble.heartbeat }
+    Config { id: i + 1, voters: [v + 1 for v in 0..g.up.len()], seed, batch_bytes: g.trouble.batch, snapshot_bytes: g.trouble.snapshot, heartbeat_ticks: g.trouble.heartbeat }
 }
 
 fn group(size: u64, seed: u64, trouble: Trouble) -> Group {
     let g = Group {
-        trouble,
+        trouble: trouble.clone(),
         nodes: [],
-        disks: [Disk { state: State {}, log: [] } for _ in 0..size],
-        handed: [0 for _ in 0..size],
+        disks: [Saved {} for _ in 0..size],
+        made: [Made {} for _ in 0..size],
         up: [true for _ in 0..size],
         side: [0 for _ in 0..size],
     }
-    for i in 0..size { g.nodes.push(Node.build(g.config(i, seed), State {}, [])) }
+    for i in 0..size { g.nodes.push(Node.build(g.config(i, seed), Saved {})) }
     g
 }
 
@@ -61,7 +71,7 @@ fn group(size: u64, seed: u64, trouble: Trouble) -> Group {
 fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
     g.now += 1
     let size = g.nodes.len()
-    let bad = g.trouble
+    let bad = g.trouble.clone()
     if chaos {
         if t.pick(bad.split) == 1 { for s in mut g.side { s = t.pick(2) } }
         if t.pick(40) == 1 { for s in mut g.side { s = 0 } }
@@ -82,7 +92,7 @@ fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
         if t.pick(6) == 1 { g.propose(i) }
         // A disk may be slow. Asking for messages meanwhile must do no harm.
         if g.nodes[i].to_save() is .Some(u) && !(chaos && t.pick(bad.slow_disk) == 1) {
-            g.disks[i].write(u)
+            store(mut g.disks[i], u)
             g.nodes[i].saved(u)
         }
         for m in g.nodes[i].take_messages() {
@@ -97,7 +107,18 @@ fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
         }
         if g.nodes[i].leader() is .Some(l) && !g.led.contains((g.nodes[i].term(), l)) { g.wrong = "a leader that was never elected" }
         g.hand_out(i)
+        if g.nodes[i].wants_snapshot() { g.snapshot(i) }
+        // The list must not grow without end.
+        if !chaos && g.nodes[i].log.len() > 200 { g.wrong = "nothing gets trimmed" }
     }
+}
+
+fn Group.snapshot(mut g: Group, i: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(g.made[i].count)
+    b.push_u64_le(g.made[i].hash)
+    b.resize(16 + g.trouble.padding, 7)
+    g.nodes[i].snapshot(b.into_vec())
 }
 
 fn Group.propose(mut g: Group, i: u64) {
@@ -109,27 +130,39 @@ fn Group.propose(mut g: Group, i: u64) {
 
 /// Checks what the server at `i` takes as committed against what the others took.
 fn Group.hand_out(mut g: Group, i: u64) {
-    for c in g.nodes[i].take_committed() {
-        let k = g.handed[i]
-        g.handed[i] += 1
-        if k == g.agreed.len() { g.agreed.push(c.clone()) } else if g.agreed[k] != c { g.wrong = "two entries in one place" }
+    let new = g.nodes[i].take_committed()
+    if new.is_empty() { return }
+    for c in new {
+        match c {
+            .Entry { place, data } => {
+                let k = g.made[i].count
+                let here = (place, std.text.from_utf8_lossy(data))
+                g.made[i].add(here.1)
+                if k == g.agreed.len() { g.agreed.push(here) } else if g.agreed[k] != here { g.wrong = "two entries in one place" }
+            },
+            .Snapshot { data, .. } => {
+                if g.made[i].count > 0 { g.caught_up += 1 }
+                g.made[i] = Made { count: std.bytes.load_u64_le(data, 0), hash: std.bytes.load_u64_le(data, 8) }
+                if data.len() != 16 + g.trouble.padding || g.made[i].count > g.agreed.len() { g.wrong = "a snapshot that isn't whole" }
+            },
+        }
     }
+    let should = Made {}
+    for k in 0..g.made[i].count { should.add(g.agreed[k].1) }
+    if g.made[i] != should { g.wrong = "a server made something else" }
 }
 
-/// Stops a server, perhaps halfway through saving.
+/// Stops a server. What it was saving may or may not have reached the disk.
 fn Group.crash(mut g: Group, i: u64, mut t: std.Tape) {
     g.up[i] = false
-    let .Some(u) = g.nodes[i].to_save() else { return }
-    let done = t.pick(u.entries.len() + 2)
-    if done == 0 { return }
-    g.disks[i].write(Unsaved { state: u.state, keep: u.keep, entries: std.slice.to_vec<Entry>(u.entries[..done - 1]) })
+    if g.nodes[i].to_save() is .Some(u) && t.pick(2) == 1 { store(mut g.disks[i], u) }
 }
 
 fn Group.restart(mut g: Group, i: u64) {
     g.up[i] = true
-    g.handed[i] = 0
+    g.made[i] = Made {}
     let c = g.config(i, g.now)
-    match try { Node.new(c, g.disks[i].state, g.disks[i].log.clone())? } {
+    match try { Node.new(c, g.disks[i].clone())? } {
         .Ok(n) => g.nodes[i] = n.clone(),
         .Err(_) => g.wrong = "a server can't start with what it saved",
     }
@@ -168,7 +201,7 @@ fn trial(mut t: std.Tape) -> str {
     if g.wrong != "" { return g.wrong }
     if g.leader() != leader { return "the leader changed for no reason" }
     if g.agreed.len() < before + 10 { return "nothing gets committed" }
-    for i in down..g.nodes.len() { if g.handed[i] + 10 < g.agreed.len() { return "a server lags behind" } }
+    for i in down..g.nodes.len() { if g.made[i].count + 10 < g.agreed.len() { return "a server lags behind" } }
     ""
 }
 

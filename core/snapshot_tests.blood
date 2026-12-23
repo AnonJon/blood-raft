@@ -1,0 +1,337 @@
+/// Snapshots: making them, starting from them, and sending them to servers that are far behind.
+namespace raft
+
+fn snap(index: u64, term: u64, text: str) -> Snapshot { Snapshot { place: Place { index, term }, data: raw(text) } }
+
+/// A server that starts from a snapshot of its first two entries, which are from term 1.
+fn from_snapshot(id: u64, term: u64, text: str, entries: Vec<Entry>) -> Node {
+    Node.build(Config { id, voters: [1, 2, 3], batch_bytes: 4 }, Saved { state: State { term }, snapshot: .Some(snap(2, 1, text)), entries: entries.clone() })
+}
+
+/// Server 1, just elected by server 2, with a snapshot of its first two entries and its first messages sent.
+fn far_ahead(text: str) -> Node {
+    let n = from_snapshot(1, 1, text, [])
+    lead(mut n)
+    let _ = flush(mut n)
+    n
+}
+
+fn part(term: u64, place: Place, at: u64, text: str, last: bool) -> Message {
+    Message { from: 1, to: 2, term, body: .Snapshot { place, at, data: raw(text), last } }
+}
+
+fn to(sent: Vec<Message>, id: u64) -> Vec<Body> {
+    let out: Vec<Body> = []
+    for m in sent { if m.to == id { out.push(m.body.clone()) } }
+    out
+}
+
+/// A server on its own with these entries committed and handed out.
+fn alone(entries: Vec<str>) -> Node {
+    let n = Node.build(Config { id: 1, voters: [1], snapshot_bytes: 50 }, Saved {})
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    for text in entries { let _ = try { n.propose(raw(text))? } }
+    let _ = flush(mut n)
+    let _ = n.take_committed()
+    n
+}
+
+test "a snapshot takes the place of what was handed out" {
+    let n = alone(["a", "b"])
+    let _ = n.propose(raw("c"))?
+    let _ = flush(mut n)
+    let _ = n.propose(raw("d"))?
+    // It covers the leader's own entry, `a` and `b`. The other two haven't been handed out.
+    n.snapshot(raw("ab"))
+    let u = n.to_save() ?? only(State {})
+    assert u == Unsaved { state: State { term: 1, vote: .Some(1) }, snapshot: .Some(snap(3, 1, "ab")), keep: 3, entries: [e(1, "c"), e(1, "d")] }
+    n.saved(u)
+    assert n.to_save().is_none() && texts(mut n) == ["c", "d"]
+    // It isn't handed out where it was made, but it is after a restart.
+    let disk = Saved {}
+    disk.apply(u)?
+    let n = Node.new(Config { id: 1, voters: [1] }, disk.clone())?
+    assert n.to_save().is_none()
+    assert n.take_committed() == [Committed.Snapshot { place: Place { index: 3, term: 1 }, data: raw("ab") }]
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    assert texts(mut n) == ["c", "d"]
+    assert n.propose(raw("e"))? == Place { index: 7, term: 2 }
+}
+
+test "a snapshot of nothing new changes nothing" {
+    let n = alone([])
+    n.snapshot(raw("one"))
+    let _ = flush(mut n)
+    let before = n.clone()
+    n.snapshot(raw("two"))
+    assert n == before
+    let n = from_snapshot(1, 1, "ab", [])
+    // The first hasn't been handed out yet.
+    n.snapshot(raw("x"))
+    assert texts(mut n) == ["[ab]"]
+    n.snapshot(raw("x"))
+    assert n.to_save().is_none()
+}
+
+test "a snapshot is wanted after enough bytes, and after more than the last one had" {
+    let n = alone(["12345678901234567"])
+    // The leader's own entry counts as 16, and the other as 16 + 17.
+    assert !n.wants_snapshot()
+    let _ = n.propose(raw("1"))?
+    let _ = flush(mut n)
+    assert !n.wants_snapshot()
+    let _ = n.take_committed()
+    assert n.wants_snapshot()
+    n.snapshot(std.slice.to_vec<u8>("x".repeat(70)))
+    assert !n.wants_snapshot()
+    for i in 0..5 {
+        assert !n.wants_snapshot()
+        let _ = n.propose(raw("1"))?
+        let _ = flush(mut n)
+        let _ = n.take_committed()
+        assert n.wants_snapshot() == (i == 4)
+        if n.wants_snapshot() { break }
+    }
+}
+
+test "a server that's far behind gets the snapshot in parts, and then the entries" {
+    let nodes: Vec<Node> = [far_ahead("0123456789"), server(2, 1, []), server(3, 1, [])]
+    let _ = nodes[0].propose(raw("c"))?
+    nodes[0].tick()
+    talk(mut nodes)
+    assert nodes[0].log.len() == 2
+    for n in mut nodes { assert texts(mut n) == ["[0123456789]", "c"] }
+    assert nodes[1].start == Place { index: 2, term: 1 } && nodes[1].log == nodes[0].log
+}
+
+test "each part waits for the one before it, and a lost one is sent again with the next heartbeat" {
+    let n = far_ahead("0123456789")
+    let place = Place { index: 2, term: 1 }
+    answer(mut n, 2, .Missing(0))
+    assert flush(mut n) == [part(2, place, 0, "0123", false)]
+    let _ = n.propose(raw("c"))?
+    assert flush(mut n).is_empty()
+    n.tick()
+    assert to(flush(mut n), 2) == [part(2, place, 0, "0123", false).body]
+    answer(mut n, 2, .Received { index: 2, bytes: 4 })
+    assert flush(mut n) == [part(2, place, 4, "4567", false)]
+    // One for another snapshot says nothing about this one.
+    answer(mut n, 2, .Received { index: 1, bytes: 8 })
+    assert flush(mut n) == [part(2, place, 4, "4567", false)]
+    // The other server restarted, and has nothing anymore.
+    answer(mut n, 2, .Received { index: 2, bytes: 0 })
+    assert flush(mut n) == [part(2, place, 0, "0123", false)]
+    answer(mut n, 2, .Received { index: 2, bytes: 8 })
+    assert flush(mut n) == [part(2, place, 8, "89", true)]
+    answer(mut n, 2, .Appended(2))
+    assert to(flush(mut n), 2) == [Body.Append { prev_index: 2, prev_term: 1, entries: [first(2)], committed: 2 }]
+}
+
+fn got(bytes: u64) -> (u64, Body) { (1, Body.Received { index: 2, bytes }) }
+
+test "parts that come twice, late or too early are ignored" {
+    let n = server(2, 1, [])
+    let place = Place { index: 2, term: 1 }
+    n.receive(part(1, place, 2, "cd", true))
+    n.receive(part(1, place, 0, "ab", false))
+    n.receive(part(1, place, 0, "ab", false))
+    n.receive(part(1, place, 4, "ef", true))
+    assert n.committed == 0 && n.leader() == .Some(1)
+    n.receive(part(1, place, 2, "cd", true))
+    n.receive(part(1, place, 2, "cd", true))
+    assert bodies(flush(mut n)) == [got(0), got(2), got(2), got(2), (1, Body.Appended(2)), (1, Body.Appended(2))]
+    assert texts(mut n) == ["[abcd]"]
+}
+
+test "parts of different snapshots aren't mixed" {
+    let n = server(2, 1, [])
+    n.receive(part(1, Place { index: 2, term: 1 }, 0, "ab", false))
+    // The leader made a new one.
+    n.receive(part(1, Place { index: 3, term: 1 }, 2, "yz", true))
+    assert n.committed == 0
+    n.receive(part(1, Place { index: 3, term: 1 }, 0, "wx", false))
+    // The next leader's may differ, even for the same entries.
+    n.receive(part(2, Place { index: 3, term: 1 }, 2, "yz", true))
+    assert n.committed == 0
+    n.receive(part(2, Place { index: 3, term: 1 }, 0, "stuv", true))
+    let _ = flush(mut n)
+    assert texts(mut n) == ["[stuv]"]
+}
+
+test "a leader's new snapshot is sent from its start" {
+    let n = far_ahead("0123456789")
+    answer(mut n, 3, .Missing(0))
+    let _ = flush(mut n)
+    answer(mut n, 3, .Received { index: 2, bytes: 4 })
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(3))
+    let _ = n.take_committed()
+    n.snapshot(raw("abcdefgh"))
+    answer(mut n, 3, .Received { index: 2, bytes: 8 })
+    assert to(flush(mut n), 3) == [Body.Snapshot { place: Place { index: 3, term: 2 }, at: 0, data: raw("abcd"), last: false }]
+}
+
+test "no snapshot is wanted while the last one is being sent, unless that server stops answering" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3], snapshot_bytes: 1 }, Saved { state: State { term: 1 }, snapshot: .Some(snap(2, 1, "ab")) })
+    lead(mut n)
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(3))
+    let _ = n.take_committed()
+    assert n.wants_snapshot()
+    answer(mut n, 3, .Missing(0))
+    let _ = flush(mut n)
+    assert !n.wants_snapshot()
+    for _ in 0..9 { n.tick() }
+    assert !n.wants_snapshot()
+    n.tick()
+    assert n.wants_snapshot()
+    answer(mut n, 3, .Received { index: 2, bytes: 1 })
+    assert !n.wants_snapshot()
+    answer(mut n, 3, .Appended(2))
+    assert n.wants_snapshot()
+}
+
+test "another server's snapshot starts the count of bytes again" {
+    let n = Node.build(Config { id: 2, voters: [1, 2, 3], snapshot_bytes: 30 }, Saved {})
+    n.receive(append(1, 0, 0, [e(1, "a"), e(1, "b")], 2))
+    let _ = flush(mut n)
+    let _ = n.take_committed()
+    assert n.wants_snapshot()
+    n.receive(part(1, Place { index: 9, term: 1 }, 0, "s", true))
+    let _ = flush(mut n)
+    assert texts(mut n) == ["[s]"] && !n.wants_snapshot()
+}
+
+test "a snapshot replaces entries that were never committed, and keeps those that follow it" {
+    let place = Place { index: 2, term: 1 }
+    // The second entry is another one, so what follows it is as well.
+    let n = server(2, 2, [e(1, "a"), e(2, "x"), e(2, "y")])
+    n.receive(part(3, place, 0, "ab", true))
+    assert n.to_save() == .Some(Unsaved { state: State { term: 3 }, snapshot: .Some(snap(2, 1, "ab")), keep: 2, entries: [] })
+    assert n.log.is_empty() && n.last() == 2
+    let n = server(2, 2, [e(1, "a"), e(1, "b"), e(2, "c")])
+    n.receive(part(3, place, 0, "ab", true))
+    assert n.to_save() == .Some(Unsaved { state: State { term: 3 }, snapshot: .Some(snap(2, 1, "ab")), keep: 2, entries: [e(2, "c")] })
+    assert n.log == [e(2, "c")]
+    // Its own entries end where the snapshot does.
+    let n = server(2, 2, [e(1, "a"), e(1, "b")])
+    n.receive(part(3, place, 0, "ab", true))
+    assert n.log.is_empty() && n.last() == 2
+}
+
+test "a snapshot of what's already committed here is only acknowledged" {
+    let n = server(2, 1, [e(1, "a"), e(1, "b"), e(1, "c")])
+    n.receive(append(1, 3, 1, [], 3))
+    let _ = flush(mut n)
+    let before = n.clone()
+    n.receive(part(1, Place { index: 2, term: 1 }, 0, "a", false))
+    assert bodies(flush(mut n)) == [(1, Body.Appended(2))]
+    assert n.snapshot == before.snapshot && n.log == before.log && texts(mut n) == ["a", "b", "c"]
+}
+
+test "a snapshot from the leader isn't handed out or acknowledged until it's on disk" {
+    let n = server(2, 1, [])
+    n.receive(part(1, Place { index: 2, term: 1 }, 0, "ab", true))
+    assert texts(mut n).is_empty() && n.take_messages().is_empty()
+    assert bodies(flush(mut n)) == [(1, Body.Appended(2))]
+    assert texts(mut n) == ["[ab]"]
+}
+
+test "a save that a snapshot has overtaken doesn't count as saving it" {
+    let n = server(2, 1, [])
+    n.receive(append(1, 0, 0, [e(1, "a"), e(1, "b"), e(1, "c")], 0))
+    let old = n.to_save() ?? only(State {})
+    n.receive(part(1, Place { index: 2, term: 1 }, 0, "ab", true))
+    n.saved(old)
+    assert n.take_messages().is_empty() && texts(mut n).is_empty()
+    assert n.to_save() == .Some(Unsaved { state: State { term: 1 }, snapshot: .Some(snap(2, 1, "ab")), keep: 2, entries: [e(1, "c")] })
+    // Neither does one with an earlier snapshot.
+    let old = n.to_save() ?? only(State {})
+    n.receive(part(1, Place { index: 5, term: 1 }, 0, "abcde", true))
+    n.saved(old)
+    assert n.take_messages().is_empty() && texts(mut n).is_empty()
+    assert n.to_save() == .Some(Unsaved { state: State { term: 1 }, snapshot: .Some(snap(5, 1, "abcde")), keep: 5, entries: [] })
+    let _ = flush(mut n)
+    assert texts(mut n) == ["[abcde]"]
+}
+
+test "entries that a server has dropped aren't needed again" {
+    let n = from_snapshot(2, 1, "ab", [])
+    n.receive(append(1, 0, 0, [e(1, "a")], 1))
+    n.receive(append(1, 1, 1, [e(1, "b"), e(1, "c")], 3))
+    assert bodies(flush(mut n)) == [(1, Body.Appended(1)), (1, Body.Appended(3))]
+    assert texts(mut n) == ["[ab]", "c"] && n.log == [e(1, "c")]
+}
+
+test "a server looks no further back than its snapshot" {
+    let n = from_snapshot(2, 3, "ab", [e(2, "x"), e(2, "y")])
+    n.receive(append(3, 4, 3, [], 0))
+    n.receive(append(3, 9, 3, [], 0))
+    assert bodies(flush(mut n)) == [(1, Body.Missing(2)), (1, Body.Missing(4))]
+}
+
+test "the entries before a snapshot count when votes are asked for" {
+    let n = from_snapshot(2, 1, "ab", [])
+    assert !votes_for(n, 1, 1) && votes_for(n, 2, 1) && votes_for(n, 1, 2)
+    let _ = wait_out(mut n)
+    assert bodies(flush(mut n))[0].1 == Body.AskVote { last_index: 2, last_term: 1 }
+}
+
+test "a server that's a little behind gets entries, while those are less than the snapshot" {
+    let n = leader(1, [])
+    for text in ["a", "b", "c"] { let _ = n.propose(raw(text))? }
+    answer(mut n, 3, .Appended(1))
+    let _ = flush(mut n)
+    answer(mut n, 3, .Appended(4))
+    answer(mut n, 2, .Appended(2))
+    let _ = n.take_committed()
+    // Room for two entries of 17 bytes, and not for three.
+    n.snapshot(std.slice.to_vec<u8>("x".repeat(50)))
+    assert n.start == Place { index: 2, term: 1 } && n.log == [e(1, "b"), e(1, "c")]
+    assert to(flush(mut n), 2) == [append(1, 2, 1, [e(1, "b"), e(1, "c")], 4).body]
+    // They stay in memory only.
+    let _ = n.propose(raw("d"))?
+    let u = n.to_save() ?? only(State {})
+    assert u.keep == 4 && u.entries == [e(1, "d")]
+}
+
+test "an empty snapshot is a snapshot" {
+    let nodes: Vec<Node> = [far_ahead(""), server(2, 1, []), server(3, 1, [])]
+    nodes[0].tick()
+    talk(mut nodes)
+    for n in mut nodes { assert texts(mut n) == ["[]"] && n.committed == 3 }
+}
+
+fn plain(keep: u64, text: str) -> Unsaved { Unsaved { state: State { term: 4 }, snapshot: .None, keep, entries: [e(4, text)] } }
+
+test "what's on disk changes as asked, or not at all" {
+    let disk = Saved {}
+    disk.apply(plain(0, "a"))?
+    disk.apply(plain(1, "b"))?
+    disk.apply(plain(1, "c"))?
+    assert disk == Saved { state: State { term: 4 }, entries: [e(4, "a"), e(4, "c")] }
+    disk.apply(Unsaved { state: State { term: 5 }, snapshot: .Some(snap(7, 4, "s")), keep: 7, entries: [e(5, "h")] })?
+    assert disk == Saved { state: State { term: 5 }, snapshot: .Some(snap(7, 4, "s")), entries: [e(5, "h")] }
+    let before = disk.clone()
+    for u in [plain(6, "x"), plain(9, "x"), Unsaved { state: State {}, snapshot: .Some(snap(9, 4, "s")), keep: 8, entries: [] }] {
+        assert (try { disk.apply(u)? }).is_err()
+        assert disk == before
+    }
+    disk.apply(plain(8, "i"))?
+    assert disk.entries == [e(5, "h"), e(4, "i")]
+}
+
+fn why(place: Place, entries: Vec<Entry>) -> Option<BadConfig> {
+    let saved = Saved { state: State { term: 3 }, snapshot: .Some(Snapshot { place }), entries: entries.clone() }
+    (try { Node.new(Config { id: 1, voters: [1] }, move saved)? }).err()
+}
+
+test "a snapshot that can't belong with the rest is refused" {
+    assert why(Place { index: 2, term: 3 }, []).is_none() && why(Place { index: 2, term: 2 }, [e(2, "a"), e(3, "b")]).is_none()
+    assert why(Place { index: 2, term: 4 }, []) == .Some(BadConfig.Entries)
+    assert why(Place { index: 2, term: 2 }, [e(1, "a")]) == .Some(BadConfig.Entries)
+    assert why(Place { index: 0, term: 1 }, []) == .Some(BadConfig.Entries)
+    assert why(Place { index: 2, term: 0 }, []) == .Some(BadConfig.Entries)
+}

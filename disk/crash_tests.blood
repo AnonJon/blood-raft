@@ -1,0 +1,192 @@
+/// Cuts the power, stops the program and makes the disk fail, at every point in a run of saves.
+/// This uses Blood's simulated disk, on which a cut can also leave part of what wasn't flushed.
+namespace raft.disk
+
+@derive(Copy, Eq)
+enum Stop {
+    /// The power goes. What wasn't flushed may be there, or part of it, or nothing.
+    Power,
+    /// Only the program stops. All it wrote can still be read, but isn't safe until it's flushed.
+    Program,
+}
+
+/// Saves what `some_saves` has, from the `done`th on. Returns how many went well, and why it ended early.
+fn save_from(done: u64) -> (u64, Option<Error>) needs { std.sys.Fs, std.test.Asserts } {
+    let all = some_saves()
+    let n = done
+    let why = try {
+        let (d, _) = Disk.open("s", 1)?
+        defer Disk.close(move d)
+        while n < all.len() {
+            let r = try { d.save(all[n])? }
+            if r.is_err() { assert (try { d.save(all[n])? }).err() == .Some(Error.Unsure) }
+            r?
+            n += 1
+        }
+    }
+    (n, why.err())
+}
+
+fn cut(at: u64, before: bool) needs { std.sim.Disk } fails { std.sys.IoError } { let _ = std.sim.Disk.run(.Cut { at, before })? }
+
+/// How many of the saves this is the result of.
+fn count(s: raft.Saved, least: u64) -> Option<u64> fails { std.Malformed } {
+    let all = some_saves()
+    for n in least..std.num.min(least + 2, all.len() + 1) { if after(all[..n])? == s { return .Some(n) } }
+    .None
+}
+
+/// Stops things at the `at`th change to the disk, or just before it, and checks what's left. Returns
+/// whether there were that many.
+fn stop_at(at: u64, before: bool, how: Stop, seed: u64) -> bool needs { std.sys.Fs, std.sim.Disk, std.test.Asserts } fails { Error, std.Malformed, std.sys.IoError } {
+    cut(at, before)?
+    let (done, why) = save_from(0)
+    if why.is_none() { return false }
+    if how == Stop.Power { std.sim.Disk.crash(seed) }
+    cut(0, false)?
+    let (d, found) = Disk.open("s", 1)?
+    d.close()
+    // The save that was cut short may have made it. All before that did.
+    let n = count(found, done)?
+    assert n.is_some()
+    // What `open` returned is safe, whatever happens next.
+    std.sim.Disk.crash(seed + 1)
+    assert look("s", 1) == .Ok(found)
+    let (end, why) = save_from(n ?? 0)
+    assert why.is_none() && end == some_saves().len()
+    let names = [f.name.clone() for f in std.sys.Fs.list("s")?]
+    names.sort()
+    assert names == ["raft.lock", "raft.log"]
+    std.sim.Disk.crash(seed + 2)
+    assert look("s", 1) == .Ok(after(some_saves())?)
+    true
+}
+
+test "nothing saved is lost, wherever the power goes or the program stops" (seed: u64) {
+    for how in [Stop.Power, Stop.Program] {
+        for before in [true, false] {
+            let at: u64 = 1
+            loop {
+                let more = false
+                for tear in [true, false] {
+                    provide { std.sim.SimDisk(), std.sys.SimFs } {
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: tear, ordered_volatile: true })
+                        more = stop_at(at, before, how, std.hash.mix64(seed * 1000 + at))?
+                    }
+                }
+                if !more { break }
+                at += 1
+            }
+            // Every save takes at least two steps, and so do opening the folder and making it.
+            assert at > 20
+        }
+    }
+}
+
+/// Lets one thing on the disk fail, and checks what's left. Returns whether something did.
+fn fail_once(faults: std.sim.SimFsFaults, seed: u64) -> bool needs { std.sys.Fs, std.sim.Disk, std.test.Asserts } fails { Error, std.Malformed } {
+    std.sim.Disk.faults(faults)
+    let (done, why) = save_from(0)
+    if why.is_none() { return false }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let (d, found) = Disk.open("s", 1)?
+    d.close()
+    assert count(found, done)?.is_some()
+    std.sim.Disk.crash(seed)
+    assert look("s", 1) == .Ok(found)
+    true
+}
+
+test "nothing saved is lost when the disk fails" (seed: u64) {
+    let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    for kind in 0..5 {
+        let at: u64 = 1
+        let failed: u64 = 0
+        while at < 60 {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                let f = match kind {
+                    0 => std.sim.SimFsFaults { eio_at: at, ..none },
+                    // A failed flush may drop what it couldn't write, though it could be read before.
+                    1 => std.sim.SimFsFaults { eio_at: at, drop_dirty_on_sync_eio: true, ..none },
+                    2 => std.sim.SimFsFaults { short_write_at: at, ..none },
+                    3 => std.sim.SimFsFaults { meta_eio_at: at, ..none },
+                    _ => std.sim.SimFsFaults { space: at * 10, ..none },
+                }
+                if fail_once(f, seed * 100 + at)? { failed += 1 }
+            }
+            at += 1
+        }
+        assert failed > 3
+    }
+}
+
+test "a disk that can't be read, or has no room, harms nothing when the folder is opened" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        assert save_from(0).1.is_none()
+        for f in [std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 }, std.sim.SimFsFaults { eio_at: 0, space: 1 }] {
+            std.sim.Disk.faults(f)
+            assert look("s", 1).err() is .Some(.Io(_))
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.sim.Disk.crash(1)
+        assert look("s", 1) == .Ok(after(some_saves())?)
+    }
+}
+
+/// Opens the folder, saves a snapshot, and returns the numbers of the files that were open.
+fn numbers() -> (i32, i32) needs { std.sys.Fs } fails { Error } {
+    let (d, _) = Disk.open("s", 1)?
+    let r = try { d.save(snapshot(9, 100, "s", []))? }
+    let h = put_down(move d)
+    pick_up(h).close()
+    r?
+    (h.lock, h.file)
+}
+
+test "no file stays open" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        // The numbers start at 3, each is used again once its file is closed, and at most three are open.
+        for _ in 0..10 {
+            let (a, b) = numbers()?
+            assert a < 6 && b < 6
+            // Not even when something fails.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert (try { numbers()? }).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        }
+    }
+}
+
+/// Writes down which folders get flushed. For `bad`, that fails with `why`.
+priv layer Watch(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, bad: str, why: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let path = dir.to_str() ?? ""
+        if path == bad { fail std.sys.io(why, path) }
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut s: Vec<str>| { s.push(path.clone()) })
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "a new folder and those above it are flushed, before anything counts as saved" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sim.SimDisk(), std.sys.SimFs, Watch(seen, "/", std.sys.IoKind.Denied) } {
+        assert look("/a/b/c", 1) == .Ok(raft.Saved {})
+        assert look("/a/b/c", 1) == .Ok(raft.Saved {})
+    }
+    let paths: Vec<str> = []
+    std.sync.Shared.with_mutex<Vec<str>, ()>(seen, |mut s: Vec<str>| { paths = s.clone() })
+    assert paths == ["/a/b", "/a", "/a/b/c", "/a/b/c"]
+}
+
+test "a folder that can't be flushed is an error" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sim.SimDisk(), std.sys.SimFs, Watch(seen, "/a", std.sys.IoKind.Denied) } {
+        assert look("/a", 1).err() == .Some(Error.Io(.Denied))
+    }
+    provide { std.sim.SimDisk(), std.sys.SimFs, Watch(seen, "/a", std.sys.IoKind.Invalid) } {
+        assert look("/a/b", 1).err() == .Some(Error.Io(.Invalid))
+    }
+}

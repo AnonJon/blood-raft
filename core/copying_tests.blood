@@ -7,7 +7,7 @@ fn e(term: u64, text: str) -> Entry { Entry { term, data: .Some(raw(text)) } }
 fn first(term: u64) -> Entry { Entry { term, data: .None } }
 
 fn server(id: u64, term: u64, log: Vec<Entry>) -> Node {
-    Node.build(Config { id, voters: [1, 2, 3] }, State { term }, log.clone())
+    Node.build(Config { id, voters: [1, 2, 3] }, Saved { state: State { term }, entries: log.clone() })
 }
 
 fn append(term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, committed: u64) -> Message {
@@ -24,7 +24,12 @@ fn leader(term: u64, log: Vec<Entry>) -> Node {
 
 fn answer(mut n: Node, from: u64, body: Body) { n.receive(Message { from, to: n.id, term: n.term(), body: body.clone() }) }
 
-fn texts(mut n: Node) -> Vec<str> { [std.text.from_utf8_lossy(c.data) for c in n.take_committed()] }
+/// The text of a committed entry, or of a snapshot in brackets.
+fn said(c: Committed) -> str {
+    match c { .Entry { data, .. } => std.text.from_utf8_lossy(data), .Snapshot { data, .. } => "[${std.text.from_utf8_lossy(data)}]" }
+}
+
+fn texts(mut n: Node) -> Vec<str> { [said(c) for c in n.take_committed()] }
 
 /// Passes messages between the servers until there are no more.
 fn talk(mut nodes: Vec<Node>) needs { std.test.Asserts } {
@@ -66,11 +71,11 @@ test "an entry is committed once more than half have it on disk, the leader's ow
     n.saved(u)
     assert n.committed == 1
     answer(mut n, 2, .Appended(2))
-    assert n.take_committed() == [Committed { place, data: raw("a") }]
+    assert n.take_committed() == [Committed.Entry { place, data: raw("a") }]
 }
 
 test "in a group of five, it takes three" {
-    let n = Node.build(Config { id: 1, voters: [5, 4, 3, 2, 1] }, State {}, [])
+    let n = Node.build(Config { id: 1, voters: [5, 4, 3, 2, 1] }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     for from in 2..4 { answer(mut n, from, .Vote(true)) }
@@ -83,7 +88,7 @@ test "in a group of five, it takes three" {
 }
 
 test "a server on its own commits what it saves" {
-    let n = Node.build(Config { id: 1, voters: [1] }, State {}, [])
+    let n = Node.build(Config { id: 1, voters: [1] }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     let _ = n.propose(raw("a"))?
@@ -115,9 +120,9 @@ test "proposals that are made together go in one message" {
 }
 
 test "a message holds up to `batch_bytes`, or one entry that's larger" {
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3], batch_bytes: 4 }, State {}, [])
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3], batch_bytes: 52 }, Saved {})
     lead(mut n)
-    for text in ["aa", "bb", "cccccc", "dd"] { let _ = n.propose(raw(text))? }
+    for text in ["aa", "bb", "a text that is too long to share a message with anything else", "dd"] { let _ = n.propose(raw(text))? }
     let sizes: Vec<u64> = []
     for _ in 0..10 {
         for m in flush(mut n) {
@@ -150,6 +155,15 @@ test "answers that come late or twice change nothing" {
     answer(mut n, 2, .Missing(0))
     n.tick()
     assert flush(mut n)[0] == append(1, 3, 1, [], 3)
+}
+
+test "a late answer doesn't make the leader skip what a server is missing" {
+    let n = leader(3, [e(1, "a"), e(1, "b"), e(1, "c")])
+    answer(mut n, 2, .Missing(0))
+    let _ = flush(mut n)
+    answer(mut n, 2, .Missing(2))
+    n.tick()
+    assert flush(mut n)[0] == append(3, 0, 0, [e(1, "a"), e(1, "b"), e(1, "c"), first(3)], 0)
 }
 
 test "a server that's missing entries is brought up to date" {
@@ -226,7 +240,7 @@ test "a restarted server keeps its entries, and hands out the committed ones aga
 test "what to save says how much of the disk stays" {
     let n = server(2, 2, [e(1, "a"), e(1, "x"), e(1, "y")])
     n.receive(append(2, 1, 1, [e(2, "b")], 0))
-    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, keep: 1, entries: [e(2, "b")] })
+    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, snapshot: .None, keep: 1, entries: [e(2, "b")] })
 }
 
 test "a save that's been overtaken only counts for what's still the same" {
@@ -235,7 +249,7 @@ test "a save that's been overtaken only counts for what's still the same" {
     let old = n.to_save() ?? only(State {})
     n.receive(append(2, 1, 1, [e(2, "b"), e(2, "c"), e(2, "d")], 0))
     n.saved(old)
-    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, keep: 1, entries: [e(2, "b"), e(2, "c"), e(2, "d")] })
+    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, snapshot: .None, keep: 1, entries: [e(2, "b"), e(2, "c"), e(2, "d")] })
     assert n.take_messages().is_empty()
     // And one whose kept part has changed counts for nothing.
     let n = server(2, 1, [e(1, "a"), e(1, "x")])
@@ -243,11 +257,11 @@ test "a save that's been overtaken only counts for what's still the same" {
     let old = n.to_save() ?? only(State {})
     n.receive(append(2, 1, 1, [e(2, "b"), e(2, "c")], 0))
     n.saved(old)
-    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, keep: 1, entries: [e(2, "b"), e(2, "c")] })
+    assert n.to_save() == .Some(Unsaved { state: State { term: 2 }, snapshot: .None, keep: 1, entries: [e(2, "b"), e(2, "c")] })
 }
 
 fn refusal(term: u64, log: Vec<Entry>) -> Option<BadConfig> {
-    (try { Node.new(Config { id: 1, voters: [1] }, State { term }, log.clone())? }).err()
+    (try { Node.new(Config { id: 1, voters: [1] }, Saved { state: State { term }, entries: log.clone() })? }).err()
 }
 
 test "entries that can't belong with the state are refused" {
@@ -258,7 +272,7 @@ test "entries that can't belong with the state are refused" {
 }
 
 test "half of a group isn't enough to commit" {
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4] }, State {}, [])
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4] }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     for from in 2..4 { answer(mut n, from, .Vote(true)) }
@@ -279,7 +293,7 @@ test "what's committed stays so when a slower server answers" {
 }
 
 test "an entry that was proposed during a save isn't part of it" {
-    let n = Node.build(Config { id: 1, voters: [1] }, State {}, [])
+    let n = Node.build(Config { id: 1, voters: [1] }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     let _ = n.propose(raw("a"))?

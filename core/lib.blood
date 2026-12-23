@@ -10,7 +10,8 @@
 /// 1. calls `tick` at a steady pace, `receive` for every message that arrives, and `propose`;
 /// 2. for as long as `to_save` returns something, writes it to disk and then calls `saved`;
 /// 3. sends what `take_messages` returns;
-/// 4. acts on what `take_committed` returns.
+/// 4. acts on what `take_committed` returns;
+/// 5. when `wants_snapshot` says so, replaces old entries with a `snapshot` of what it made from them.
 namespace raft
 
 /// What a server has to remember through a crash, besides its entries. A server that forgets it can
@@ -30,23 +31,60 @@ pub struct Entry {
     pub data: Option<Vec<u8>>,
 }
 
-/// What has to be written to disk: `state` first, and then the entries.
+/// Where an entry is in the list, counted from 1. If a different term is committed at `index`, the
+/// entry is lost.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Place { pub index: u64 = 0, pub term: u64 = 0 }
+
+/// Stands in for every entry up to and including the one at `place`.
+@derive(Eq, Hash, Show)
+pub struct Snapshot { pub place: Place = Place {}, pub data: Vec<u8> = [] }
+
+/// All that a server has on disk. One that never ran has `Saved {}`.
+@derive(Eq, Hash, Show)
+pub struct Saved {
+    pub state: State = State {},
+    pub snapshot: Option<Snapshot> = .None,
+    /// What comes after the snapshot, or all entries if there is none.
+    pub entries: Vec<Entry> = [],
+}
+
+/// A change to what's on disk. After a crash, either all of it must be there or none of it.
 @derive(Eq, Hash, Show)
 pub struct Unsaved {
     pub state: State,
-    /// How many of the entries on disk stay, counted from the first. Any others have to go.
+    /// Replaces the last snapshot, and all entries.
+    pub snapshot: Option<Snapshot>,
+    /// Entries on disk with a higher index than this have to go.
     pub keep: u64,
-    /// What comes after those.
+    /// What comes after `keep`.
     pub entries: Vec<Entry>,
 }
 
-/// Where an entry is in the list. If a different term is committed at `index`, the entry is lost.
-@derive(Copy, Eq, Hash, Show)
-pub struct Place { pub index: u64, pub term: u64 }
+/// Does to `s` what `u` asks. It fails, and changes nothing, if `u.keep` isn't an index that `s` goes
+/// up to, or is one that its snapshot already covers.
+pub fn Saved.apply(mut s: Saved, u: Unsaved) fails { std.Malformed } {
+    if u.snapshot is .Some(new) {
+        if u.keep != new.place.index { fail std.Malformed { at: u.keep } }
+        s.snapshot = .Some(new.clone())
+        s.entries = []
+    } else {
+        let start: u64 = if s.snapshot is .Some(old) { old.place.index } else { 0 }
+        if u.keep < start || u.keep - start > s.entries.len() { fail std.Malformed { at: u.keep } }
+        s.entries.truncate(u.keep - start)
+    }
+    s.state = u.state
+    for e in u.entries { s.entries.push(e.clone()) }
+}
 
-/// An entry that every server has or will get, at this place.
 @derive(Eq, Hash, Show)
-pub struct Committed { pub place: Place, pub data: Vec<u8> }
+pub enum Committed {
+    /// Every server has this entry at this place, or will get it.
+    Entry { place: Place, data: Vec<u8> },
+    /// Start over from this: throw away what was made from all entries so far. It comes first after a
+    /// restart, and when this server was so far behind that the entries it missed are gone.
+    Snapshot { place: Place, data: Vec<u8> },
+}
 
 /// Only the leader takes proposals.
 @derive(Copy, Eq, Show)
@@ -63,8 +101,12 @@ pub struct Config {
     pub election_ticks: u64 = 10,
     /// How many ticks a leader lets pass between telling the others that it's there.
     pub heartbeat_ticks: u64 = 1,
-    /// About how many bytes of entries go in one message. One that's larger goes on its own.
+    /// About how many bytes of entries or of a snapshot go in one message. An entry that's larger goes
+    /// on its own.
     pub batch_bytes: u64 = 65536,
+    /// A server wants a snapshot after at least this many bytes of entries. It also waits for at least as
+    /// many as the last snapshot had, so that making them never takes most of the time.
+    pub snapshot_bytes: u64 = 1048576,
     /// Varies the random waits. Servers with the same seed still wait differently.
     pub seed: u64 = 0,
 }
@@ -77,8 +119,8 @@ pub enum BadConfig {
     Repeated { id: u64 },
     /// `heartbeat_ticks` is 0, or isn't less than `election_ticks`.
     Ticks,
-    /// The entries can't belong with the state: a term is lower than the one before it, or higher than
-    /// `state.term`.
+    /// The snapshot and entries can't belong with the state: a term is lower than the one before it, or
+    /// higher than `state.term`.
     Entries,
 }
 
@@ -99,6 +141,10 @@ pub enum Body {
     Appended { upto: u64 },
     /// The sender doesn't have the entry at `prev_index`. It may have the ones up to `try_index`.
     Missing { try_index: u64 },
+    /// Says that `from` leads, and gives the part of its snapshot that starts at byte `at`.
+    Snapshot { place: Place, at: u64, data: Vec<u8>, last: bool },
+    /// The sender has this many bytes of the snapshot for `index`, and needs the rest.
+    Received { index: u64, bytes: u64 },
     /// Tells a server that still thinks it leads that the others have moved on.
     Outdated,
 }
@@ -112,6 +158,11 @@ priv struct Peer {
     priv matched: u64 = 0,
     /// The last `committed` it was sent.
     priv told: u64 = 0,
+    /// How many bytes it has of the snapshot for `part_of`.
+    priv received: u64 = 0,
+    priv part_of: u64 = 0,
+    /// Ticks since it last answered.
+    priv quiet: u64 = 0,
     /// Whether an answer is due. Until then it gets only heartbeats, which also make up for loss.
     priv waiting: bool = false,
     priv heartbeat: bool = true,
@@ -125,17 +176,28 @@ pub struct Node {
     priv election_ticks: u64,
     priv heartbeat_ticks: u64,
     priv batch_bytes: u64,
+    priv snapshot_bytes: u64,
     priv random: u64,
     priv role: Role = .Follower,
     priv now: State,
     /// What is known to be on disk.
     priv disk: State,
+    priv snapshot: Snapshot,
+    priv snapshot_saved: bool = true,
+    /// The snapshot that the leader is sending, as far as it has arrived.
+    priv incoming: Snapshot = Snapshot {},
+    /// The last entry that isn't in `log` anymore. It may be from before the snapshot, so that servers
+    /// that are only a little behind don't need the snapshot.
+    priv start: Place,
+    /// The entries after `start`.
     priv log: Vec<Entry>,
-    /// How many of `log` are known to be on disk.
+    /// Up to which index the entries are known to be on disk, or covered by the snapshot.
     priv log_saved: u64,
-    priv committed: u64 = 0,
-    /// How many entries `take_committed` has been through.
+    priv committed: u64,
+    /// Up to which index `take_committed` has been.
     priv taken: u64 = 0,
+    /// How many bytes of entries that was, since the snapshot.
+    priv taken_bytes: u64 = 0,
     /// In the order of `voters`, for a leader. It has a place for itself, which isn't used.
     priv peers: Vec<Peer> = [],
     priv leader: Option<u64> = .None,
@@ -148,37 +210,49 @@ pub struct Node {
     priv outbox: Vec<Message> = [],
 }
 
-/// Starts a server with what it last wrote to disk, or `State {}` and no entries if it never ran.
+/// Starts a server with what it has on disk, or `Saved {}` if it never ran.
 ///
-/// Committed entries come out of `take_committed` again from the first, so that the caller can rebuild
-/// what it made from them. A server that has lost its disk must not come back under the same id.
-pub fn Node.new(config: Config, state: State, move log: Vec<Entry>) -> Node fails { BadConfig } {
+/// The snapshot comes out of `take_committed` again, and all committed entries after it, so that the
+/// caller can rebuild what it made from them. A server that has lost its disk must not come back under
+/// the same id.
+pub fn Node.new(config: Config, move saved: Saved) -> Node fails { BadConfig } {
     if !config.voters.contains(config.id) { fail .NotAVoter }
     for i in 0..config.voters.len() {
         if place_of(config.voters, config.voters[i]) != .Some(i) { fail .Repeated(config.voters[i]) }
     }
     if config.heartbeat_ticks == 0 || config.heartbeat_ticks >= config.election_ticks { fail .Ticks }
     let term: u64 = 1
-    for e in log {
-        if e.term < term || e.term > state.term { fail .Entries }
+    if saved.snapshot is .Some(s) {
+        if s.place.index == 0 || s.place.term == 0 { fail .Entries }
+        term = s.place.term
+    }
+    for e in saved.entries {
+        if e.term < term { fail .Entries }
         term = e.term
     }
-    Node.build(config, state, move log)
+    if term > std.num.max(saved.state.term, 1) { fail .Entries }
+    Node.build(config, move saved)
 }
 
 /// [[Node.new]], for arguments that are known to be good.
-fn Node.build(config: Config, state: State, move log: Vec<Entry>) -> Node {
+fn Node.build(config: Config, move saved: Saved) -> Node {
+    let snapshot = saved.snapshot ?? Snapshot {}
+    let start = snapshot.place
     let n = Node {
         id: config.id,
         voters: config.voters.clone(),
         election_ticks: config.election_ticks,
         heartbeat_ticks: config.heartbeat_ticks,
         batch_bytes: config.batch_bytes,
+        snapshot_bytes: config.snapshot_bytes,
         random: std.hash.mix64(config.seed ^ std.hash.mix64(config.id)),
-        now: state,
-        disk: state,
-        log_saved: log.len(),
-        log,
+        now: saved.state,
+        disk: saved.state,
+        snapshot,
+        start,
+        log_saved: start.index + saved.entries.len(),
+        log: saved.entries.clone(),
+        committed: start.index,
         votes: [false for _ in config.voters],
     }
     n.wait_again()
@@ -189,6 +263,7 @@ fn Node.build(config: Config, state: State, move log: Vec<Entry>) -> Node {
 pub fn Node.tick(mut n: Node) {
     n.elapsed += 1
     if n.role == Role.Leader {
+        for p in mut n.peers { p.quiet += 1 }
         if n.elapsed >= n.heartbeat_ticks {
             n.elapsed = 0
             for p in mut n.peers { p.heartbeat = true }
@@ -203,7 +278,7 @@ pub fn Node.tick(mut n: Node) {
 pub fn Node.propose(mut n: Node, move data: Vec<u8>) -> Place fails { NotLeader } {
     if n.role != Role.Leader { fail NotLeader { leader: n.leader } }
     n.log.push(Entry { term: n.now.term, data: .Some(data) })
-    Place { index: n.log.len(), term: n.now.term }
+    Place { index: n.last(), term: n.now.term }
 }
 
 /// Takes a message from another server. They may be lost, repeated, late or out of order.
@@ -223,8 +298,8 @@ pub fn Node.receive(mut n: Node, m: Message) {
     match m.body {
         .AskVote { last_index, last_term } => {
             // A server with fewer entries could be missing a committed one, so it mustn't lead.
-            let ours = n.term_at(n.log.len())
-            let complete = last_term > ours || (last_term == ours && last_index >= n.log.len())
+            let ours = n.term_at(n.last())
+            let complete = last_term > ours || (last_term == ours && last_index >= n.last())
             let granted = complete && (n.now.vote.is_none() || n.now.vote == .Some(m.from))
             if granted {
                 n.now.vote = .Some(m.from)
@@ -234,15 +309,13 @@ pub fn Node.receive(mut n: Node, m: Message) {
         },
         .Vote(granted) => if granted && n.role == Role.Candidate { n.count_vote(sender) },
         .Append { prev_index, prev_term, entries, committed } => {
-            n.role = .Follower
-            n.leader = .Some(m.from)
-            n.wait_again()
-            if prev_index > n.log.len() {
-                n.tell(m.from, .Missing(n.log.len()))
-            } else if n.term_at(prev_index) != prev_term {
+            n.hear(m.from)
+            if prev_index > n.last() {
+                n.tell(m.from, .Missing(n.last()))
+            } else if prev_index > n.start.index && n.term_at(prev_index) != prev_term {
                 // None of the entries of a term that's wrong here are likely to be right.
                 let i = prev_index - 1
-                while i > 0 && n.term_at(i) == n.term_at(prev_index) { i -= 1 }
+                while i > n.start.index && n.term_at(i) == n.term_at(prev_index) { i -= 1 }
                 n.tell(m.from, .Missing(i))
             } else {
                 n.put(prev_index, entries)
@@ -254,6 +327,7 @@ pub fn Node.receive(mut n: Node, m: Message) {
         .Appended(upto) => if n.role == Role.Leader {
             let p = n.peers[sender]
             p.waiting = false
+            p.quiet = 0
             p.matched = std.num.max(p.matched, upto)
             p.next = p.matched + 1
             n.peers[sender] = p
@@ -262,7 +336,30 @@ pub fn Node.receive(mut n: Node, m: Message) {
         .Missing(try_index) => if n.role == Role.Leader {
             let p = n.peers[sender]
             p.waiting = false
+            p.quiet = 0
             p.next = std.num.max(p.matched + 1, std.num.min(p.next, try_index + 1))
+            n.peers[sender] = p
+        },
+        .Snapshot { place, at, data, last } => {
+            n.hear(m.from)
+            if place.index > n.committed {
+                if n.incoming.place != place { n.incoming = Snapshot { place } }
+                if at == n.incoming.data.len() {
+                    n.incoming.data.append_copy(data)
+                    if last { n.install() }
+                }
+            }
+            if place.index <= n.committed {
+                n.tell(m.from, .Appended(place.index))
+            } else {
+                n.tell(m.from, .Received { index: place.index, bytes: n.incoming.data.len() })
+            }
+        },
+        .Received { index, bytes } => if n.role == Role.Leader {
+            let p = n.peers[sender]
+            p.waiting = false
+            p.quiet = 0
+            if p.part_of == index { p.received = bytes }
             n.peers[sender] = p
         },
         .Outdated => {},
@@ -272,19 +369,23 @@ pub fn Node.receive(mut n: Node, m: Message) {
 /// What has to be written to disk before anything more can be sent, if there is something.
 pub fn Node.to_save(n: Node) -> Option<Unsaved> {
     if n.is_saved() { return .None }
-    .Some(Unsaved { state: n.now, keep: n.log_saved, entries: n.log[n.log_saved..].to_vec() })
+    let snapshot: Option<Snapshot> = if n.snapshot_saved { .None } else { .Some(n.snapshot.clone()) }
+    let keep = if n.snapshot_saved { n.log_saved } else { n.snapshot.place.index }
+    .Some(Unsaved { state: n.now, snapshot, keep, entries: n.log[keep - n.start.index..].to_vec() })
 }
 
 /// Says that `u`, from `to_save`, is safely on disk.
 pub fn Node.saved(mut n: Node, u: Unsaved) {
     n.disk = u.state
+    if u.snapshot is .Some(s) && s.place == n.snapshot.place { n.snapshot_saved = true }
     // The entries may have changed since. One place and term is always the same entry.
     if n.log_saved >= u.keep {
-        n.log_saved = u.keep
+        let upto = u.keep
         for e in u.entries {
-            if n.log_saved == n.log.len() || n.log[n.log_saved].term != e.term { break }
-            n.log_saved += 1
+            if upto >= n.start.index && (upto == n.last() || n.term_at(upto + 1) != e.term) { break }
+            upto += 1
         }
+        n.log_saved = std.num.max(upto, n.snapshot.place.index)
     }
     // A server's own vote and entries count once a crash can't undo them, like anyone else's.
     if n.disk == n.now && n.role == Role.Candidate {
@@ -300,22 +401,61 @@ pub fn Node.take_messages(mut n: Node) -> Vec<Message> {
     // Entries are left until now, so that many proposals can share a message.
     for i in 0..n.peers.len() {
         let p = n.peers[i]
-        let news = p.next <= n.log.len() || p.told < n.committed
+        let news = p.next <= n.last() || p.told < n.committed
         if n.voters[i] != n.id && (p.heartbeat || (news && !p.waiting)) { n.send_entries(i) }
     }
     std.mem.take(mut n.outbox)
 }
 
-/// The entries committed since the last call, in order.
+/// What was committed since the last call, in order.
 pub fn Node.take_committed(mut n: Node) -> Vec<Committed> {
     let out: Vec<Committed> = []
     // What isn't on this server's own disk yet has to wait, or a restart could take it back.
+    if n.taken < n.snapshot.place.index {
+        if !n.snapshot_saved { return out }
+        n.taken = n.snapshot.place.index
+        n.taken_bytes = 0
+        out.push(.Snapshot { place: n.snapshot.place, data: n.snapshot.data.clone() })
+    }
     while n.taken < std.num.min(n.committed, n.log_saved) {
-        let e = n.log[n.taken].clone()
+        let e = n.log[n.taken - n.start.index].clone()
         n.taken += 1
-        if e.data is .Some(data) { out.push(Committed { place: Place { index: n.taken, term: e.term }, data: data.clone() }) }
+        n.taken_bytes += e.size()
+        if e.data is .Some(data) { out.push(.Entry { place: Place { index: n.taken, term: e.term }, data: data.clone() }) }
     }
     out
+}
+
+/// Replaces all that `take_committed` has returned so far with `data`, which must hold what this server
+/// needs to start over from there. Call it only once all of that has been acted on.
+///
+/// It's written to disk with the next save, along with the entries it doesn't cover.
+pub fn Node.snapshot(mut n: Node, move data: Vec<u8>) {
+    if n.taken <= n.snapshot.place.index { return }
+    // Some entries stay in memory for servers that are a little behind, as long as sending those is
+    // less than sending the snapshot.
+    let from = n.taken
+    let bytes: u64 = 0
+    while from > n.start.index {
+        bytes += n.log[from - n.start.index - 1].size()
+        if bytes > data.len() { break }
+        from -= 1
+    }
+    n.snapshot = Snapshot { place: Place { index: n.taken, term: n.term_at(n.taken) }, data }
+    n.snapshot_saved = false
+    n.taken_bytes = 0
+    n.forget(Place { index: from, term: n.term_at(from) })
+}
+
+/// Whether it's time to call `snapshot`.
+pub fn Node.wants_snapshot(n: Node) -> bool {
+    if n.taken_bytes < std.num.max(n.snapshot_bytes, n.snapshot.data.len()) { return false }
+    // A server that's being sent the last one would have to start over with the new one, and if that
+    // kept happening it would never catch up.
+    for p in n.peers {
+        if p.next <= n.start.index && p.quiet < n.election_ticks { return false }
+    }
+    true
 }
 
 pub fn Node.role(n: Node) -> Role { n.role }
@@ -333,7 +473,7 @@ priv fn Node.stand(mut n: Node) {
     n.now.vote = .Some(n.id)
     n.wait_again()
     for v in n.voters.clone() {
-        if v != n.id { n.tell(v, .AskVote { last_index: n.log.len(), last_term: n.term_at(n.log.len()) }) }
+        if v != n.id { n.tell(v, .AskVote { last_index: n.last(), last_term: n.term_at(n.last()) }) }
     }
 }
 
@@ -345,7 +485,39 @@ priv fn Node.follow(mut n: Node, term: u64) {
     n.now = State { term }
     n.leader = .None
     n.peers = []
+    // The next leader's snapshot may be made up differently.
+    n.incoming = Snapshot {}
     for v in mut n.votes { v = false }
+}
+
+/// Takes `from` as this term's leader.
+priv fn Node.hear(mut n: Node, from: u64) {
+    n.role = .Follower
+    n.leader = .Some(from)
+    n.wait_again()
+}
+
+/// Puts the leader's snapshot, now complete, in place of the entries it covers.
+priv fn Node.install(mut n: Node) {
+    n.snapshot = std.mem.replace(mut n.incoming, Snapshot {})
+    n.snapshot_saved = false
+    let place = n.snapshot.place
+    // Those after it may be on disk, but they're saved again along with it.
+    n.log_saved = place.index
+    // They stay only if this server had the same ones before it.
+    if place.index <= n.last() && n.term_at(place.index) == place.term {
+        n.forget(place)
+    } else {
+        n.log = []
+        n.start = place
+    }
+    n.committed = place.index
+}
+
+/// Drops the entries up to `place` from memory.
+priv fn Node.forget(mut n: Node, place: Place) {
+    n.log = n.log[place.index - n.start.index..].to_vec()
+    n.start = place
 }
 
 priv fn Node.count_vote(mut n: Node, voter: u64) {
@@ -356,7 +528,7 @@ priv fn Node.count_vote(mut n: Node, voter: u64) {
         n.role = .Leader
         n.leader = .Some(n.id)
         n.elapsed = 0
-        n.peers = [Peer { next: n.log.len() + 1 } for _ in n.voters]
+        n.peers = [Peer { next: n.last() + 1 } for _ in n.voters]
         // Entries from earlier terms can only be committed along with one from this term.
         n.log.push(Entry { term: n.now.term, data: .None })
     }
@@ -380,10 +552,12 @@ priv fn Node.has(n: Node, i: u64) -> u64 { if n.voters[i] == n.id { n.log_saved 
 /// Puts the leader's entries after the first `at`. Entries that differ go, and all that follow them.
 priv fn Node.put(mut n: Node, at: u64, entries: Vec<Entry>) {
     for k in 0..entries.len() {
+        // How many entries come before this one. What was dropped is committed, so it's the same.
         let i = at + k
-        if i < n.log.len() {
-            if n.log[i].term == entries[k].term { continue }
-            n.log.truncate(i)
+        if i < n.start.index { continue }
+        if i < n.last() {
+            if n.term_at(i + 1) == entries[k].term { continue }
+            n.log.truncate(i - n.start.index)
             n.log_saved = std.num.min(n.log_saved, i)
         }
         n.log.push(entries[k].clone())
@@ -393,25 +567,44 @@ priv fn Node.put(mut n: Node, at: u64, entries: Vec<Entry>) {
 /// Sends the server at `i` in `voters` what it's missing, as far as that fits in a message.
 priv fn Node.send_entries(mut n: Node, i: u64) {
     let p = n.peers[i]
-    let entries: Vec<Entry> = []
-    let bytes: u64 = 0
-    for e in n.log[p.next - 1..] {
-        bytes += if e.data is .Some(d) { d.len() } else { 0 }
-        if !entries.is_empty() && bytes > n.batch_bytes { break }
-        entries.push(e.clone())
+    if p.next <= n.start.index {
+        let place = n.snapshot.place
+        if p.part_of != place.index {
+            p.part_of = place.index
+            p.received = 0
+        }
+        let end = std.num.min(n.snapshot.data.len(), p.received + std.num.max(n.batch_bytes, 1))
+        let last = end == n.snapshot.data.len()
+        n.tell(n.voters[i], .Snapshot { place, at: p.received, data: std.slice.to_vec<u8>(n.snapshot.data[p.received..end]), last })
+    } else {
+        let entries: Vec<Entry> = []
+        let bytes: u64 = 0
+        for e in n.log[p.next - n.start.index - 1..] {
+            bytes += e.size()
+            if !entries.is_empty() && bytes > n.batch_bytes { break }
+            entries.push(e.clone())
+        }
+        let prev_index = p.next - 1
+        n.tell(n.voters[i], .Append { prev_index, prev_term: n.term_at(prev_index), entries, committed: n.committed })
+        p.told = n.committed
     }
-    let prev_index = p.next - 1
-    n.tell(n.voters[i], .Append { prev_index, prev_term: n.term_at(prev_index), entries, committed: n.committed })
-    p.told = n.committed
     p.waiting = true
     p.heartbeat = false
     n.peers[i] = p
 }
 
-priv fn Node.is_saved(n: Node) -> bool { n.now == n.disk && n.log_saved == n.log.len() }
+priv fn Node.is_saved(n: Node) -> bool { n.now == n.disk && n.snapshot_saved && n.log_saved == n.last() }
 
-/// The term of the entry at `index`, counted from 1, or 0 for the start of the list.
-priv fn Node.term_at(n: Node, index: u64) -> u64 { if index == 0 { 0 } else { n.log[index - 1].term } }
+/// The index of the last entry.
+fn Node.last(n: Node) -> u64 { n.start.index + n.log.len() }
+
+/// The term of the entry at `index`, which mustn't be before `start`.
+priv fn Node.term_at(n: Node, index: u64) -> u64 {
+    if index == n.start.index { n.start.term } else { n.log[index - n.start.index - 1].term }
+}
+
+/// About how much room the entry takes in a message or on disk.
+priv fn Entry.size(e: Entry) -> u64 { 16 + if e.data is .Some(d) { d.len() } else { 0 } }
 
 /// Starts a new wait for the leader, of a random length.
 priv fn Node.wait_again(mut n: Node) {

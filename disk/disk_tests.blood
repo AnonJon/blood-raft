@@ -1,0 +1,184 @@
+namespace raft.disk
+
+fn raw(text: str) -> Vec<u8> { std.slice.to_vec<u8>(text) }
+fn e(term: u64, text: str) -> raft.Entry { raft.Entry { term, data: .Some(raw(text)) } }
+fn more(term: u64, keep: u64, entries: Vec<raft.Entry>) -> raft.Unsaved {
+    raft.Unsaved { state: raft.State { term, vote: .Some(2) }, snapshot: .None, keep, entries: entries.clone() }
+}
+fn snapshot(term: u64, index: u64, data: str, entries: Vec<raft.Entry>) -> raft.Unsaved {
+    raft.Unsaved { state: raft.State { term }, snapshot: .Some(raft.Snapshot { place: raft.Place { index, term }, data: raw(data) }), keep: index, entries: entries.clone() }
+}
+
+/// What the folder holds, or why it can't be opened.
+fn look(dir: str, id: u64) -> Result<raft.Saved, Error> needs { std.sys.Fs } {
+    try {
+        let (d, saved) = Disk.open(dir, id)?
+        d.close()
+        saved
+    }
+}
+
+/// Saves in the order that a server might.
+fn some_saves() -> Vec<raft.Unsaved> {
+    [
+        more(1, 0, []),
+        more(1, 0, [raft.Entry { term: 1, data: .None }, e(1, "a"), e(1, "")]),
+        more(3, 1, [e(2, "b"), e(3, "c")]),
+        snapshot(3, 2, "ab", [e(3, "c")]),
+        more(4, 3, [e(4, "d")]),
+        more(5, 2, [e(5, "e"), e(5, "f"), e(5, "g")]),
+        snapshot(5, 9, "", []),
+        more(6, 9, [e(6, "h")]),
+    ]
+}
+
+/// Saves each of these after a restart, or all of them in one go.
+fn check_saves(dir: str, restart: bool) needs { std.sys.Fs, std.test.Asserts } fails { Error, std.Malformed } {
+    let all = some_saves()
+    let should = raft.Saved {}
+    let i: u64 = 0
+    while i < all.len() {
+        let (d, found) = Disk.open(dir, 1)?
+        defer Disk.close(move d)
+        assert found == should
+        assert look(dir, 1).err() == .Some(Error.InUse)
+        loop {
+            d.save(all[i])?
+            should.apply(all[i])?
+            i += 1
+            if restart || i == all.len() { break }
+        }
+    }
+    assert look(dir, 1) == .Ok(should)
+}
+
+test "what's saved is there again" {
+    provide { std.sys.MemFs } {
+        check_saves("a/b", true)?
+        check_saves("c", false)?
+    }
+}
+
+test "what's saved is there again, on the real disk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path()
+        let ok: Option<()> = try {
+            check_saves("$dir/a/b", true)?
+            check_saves("$dir/c", false)?
+            let names = [f.name.clone() for f in std.sys.Fs.list("$dir/c")?]
+            assert names == ["raft.lock", "raft.log"]
+        }
+        std.r#test.TempDir.close(move t)?
+        assert ok.is_some()
+    }
+}
+
+test "a folder that's in use, or another server's, is refused" {
+    provide { std.sys.MemFs } {
+        let (d, _) = Disk.open("x", 1)?
+        assert look("x", 1).err() == .Some(Error.InUse)
+        d.close()
+        assert look("x", 2).err() == .Some(Error.Other(1))
+        assert look("x", 1) == .Ok(raft.Saved {})
+    }
+}
+
+fn reads(file: [u8], id: u64) -> Result<raft.Saved, Error> { try { read(file, id)? } }
+fn parses(content: [u8]) -> bool { (try { parse(content)? }).is_ok() }
+
+/// A file with a start and these saves, and where each record begins.
+fn file_of(saves: Vec<raft.Unsaved>) -> (Vec<u8>, Vec<u64>) {
+    let out = start_of(1)
+    let at: Vec<u64> = []
+    for u in saves { at.push(out.len()); add(mut out, u) }
+    (out.into_vec(), at)
+}
+
+fn after(saves: [raft.Unsaved]) -> raft.Saved fails { std.Malformed } {
+    let s = raft.Saved {}
+    for u in saves { s.apply(u)? }
+    s
+}
+
+test "a last save that's cut short is dropped, wherever the cut is" {
+    let saves = some_saves()
+    let (file, at) = file_of(saves)
+    let last = at[at.len() - 1]
+    let before = after(saves[..saves.len() - 1])?
+    for n in last..file.len() {
+        assert reads(file[..n], 1) == .Ok(before.clone())
+        // The file may already be longer, with nothing written there.
+        let padded = std.bytes.Bytes.from_vec(std.slice.to_vec<u8>(file[..n]))
+        padded.resize(file.len(), 0)
+        if n < file.len() - 8 { assert reads(padded, 1) == .Ok(before.clone()) }
+    }
+    assert reads(file, 1) == .Ok(after(saves)?)
+}
+
+test "a changed byte anywhere before the last save is noticed" {
+    let saves = some_saves()
+    let (file, at) = file_of(saves)
+    for i in 0..at[at.len() - 1] {
+        for bit in [1u8, 128] {
+            let bad = file.clone()
+            bad[i] = bad[i] ^ bit
+            let begin: u64 = 0
+            for a in at { if a <= i { begin = a } }
+            assert reads(bad, 1).err() == .Some(Error.Damaged(begin))
+        }
+    }
+}
+
+test "a missing first save is noticed" {
+    let (file, _) = file_of([])
+    assert reads(file, 1).err() == .Some(Error.Damaged(START))
+    assert reads([], 1).err() == .Some(Error.Damaged(0))
+}
+
+test "a last save that's cut short may hold a whole file, or what looks like more saves" {
+    let (inner, _) = file_of(some_saves())
+    let first = more(1, 0, [])
+    let big = more(1, 0, [raft.Entry { term: 1, data: .Some(inner) }, e(1, "end")])
+    let (file, _) = file_of([first.clone(), big])
+    assert reads(file[..file.len() - 1], 1) == .Ok(after([first])?)
+}
+
+test "a file in another format is refused" {
+    let other = std.bytes.Bytes.new()
+    other.push_str("raftlog2")
+    other.push_u64_le(1)
+    other.push_u32_le(std.hash.crc32c(other))
+    add(mut other, more(1, 0, []))
+    assert reads(other, 1).err() == .Some(Error.Damaged(0))
+}
+
+test "a snapshot makes the file small again" {
+    provide { std.sys.MemFs } {
+        let (d, _) = Disk.open("s", 1)?
+        defer Disk.close(move d)
+        d.save(more(1, 0, [e(1, "x".repeat(10000))]))?
+        assert std.sys.Fs.stat("s/raft.log")?.len > 10000
+        d.save(snapshot(1, 1, "x", []))?
+        assert std.sys.Fs.stat("s/raft.log")?.len < 100
+    }
+}
+
+test "records that can't follow each other are noticed" {
+    // Both are whole, but the second keeps an entry that isn't there.
+    let (file, at) = file_of([more(1, 0, []), more(1, 1, [])])
+    assert reads(file, 1).err() == .Some(Error.Damaged(at[1]))
+}
+
+test "content that doesn't make sense is refused" {
+    let good = std.bytes.Bytes.new()
+    add(mut good, snapshot(3, 2, "ab", [e(3, "c")]))
+    let content = std.slice.to_vec<u8>(good.view_range(HEAD, good.len()))
+    assert parses(content)
+    // All of it is needed. Without the last entry it still makes sense.
+    let whole_without = content.len() - 18
+    for n in 0..content.len() { assert parses(content[..n]) == (n == whole_without) }
+    let bad = content.clone()
+    bad[8] = 2
+    assert !parses(bad)
+}

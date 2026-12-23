@@ -1,0 +1,229 @@
+/// Runs whole groups on simulated disks that lose power in the middle of a save, or fail, while
+/// messages get lost and entries are being proposed.
+namespace raft.disk
+
+/// A disk for every server, of which one is in use at a time.
+struct Disks { using: u64, all: Vec<std.sim.SimFs> }
+
+priv layer Pick(d: std.sync.Shared<std.sync.Mutex<Disks>>): std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Ok(.Done)
+        std.sync.Shared.with_mutex<Disks, ()>(d, |mut m: Disks| { got = try { std.sim.sim_fs_run(mut m.all[m.using], op)? } })
+        got?
+    }
+    fn crash(seed: u64) { std.sync.Shared.with_mutex<Disks, ()>(d, |mut m: Disks| { std.sim.sim_fs_crash(mut m.all[m.using], seed) }) }
+    fn crash_from(mut t: std.Tape) { std.sync.Shared.with_mutex<Disks, ()>(d, |mut m: Disks| { std.sim.sim_fs_crash_from(mut m.all[m.using], mut t) }) }
+    fn faults(f: std.sim.SimFsFaults) { std.sync.Shared.with_mutex<Disks, ()>(d, |mut m: Disks| { m.all[m.using].faults = f; m.all[m.using].ops = 0 }) }
+    fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) {}
+}
+
+/// Turns to the disk of the server at `i`.
+fn turn_to(d: std.sync.Shared<std.sync.Mutex<Disks>>, i: u64) { std.sync.Shared.with_mutex<Disks, ()>(d, |mut m: Disks| { m.using = i }) }
+
+priv bundle Sim = { std.sys.Fs, std.sim.Disk }
+
+/// An open [[Disk]] between two uses, so that a server can be thrown away like any other value.
+struct Held { lock: i32, file: i32, dir: str, id: u64, len: u64, unsure: bool }
+
+fn put_down(move d: Disk) -> Held {
+    let Disk { lock, file, dir, id, len, unsure } = move d
+    Held { lock: std.os.into_raw(move lock), file: std.os.into_raw(move file), dir, id, len, unsure }
+}
+
+fn pick_up(h: Held) -> Disk {
+    Disk { lock: std.os.from_raw(h.lock), file: std.os.from_raw(h.file), dir: h.dir.clone(), id: h.id, len: h.len, unsure: h.unsure }
+}
+
+struct Server {
+    node: raft.Node,
+    /// `None` while it's down.
+    held: Option<Held> = .None,
+    /// What it was told is on disk, and what else may be, if a save was cut short.
+    kept: raft.Saved = raft.Saved {},
+    maybe: Option<raft.Saved> = .None,
+    /// What it made from the committed entries: how many there were, and a hash of them.
+    count: u64 = 0,
+    hash: u64 = 0,
+}
+
+struct Flying { due: u64, m: raft.Message }
+
+struct Group {
+    servers: Vec<Server> = [],
+    flying: Vec<Flying> = [],
+    now: u64 = 0,
+    agreed: Vec<(raft.Place, str)> = [],
+    proposed: u64 = 0,
+    trouble: Trouble,
+    wrong: str = "",
+    /// How often a save was cut short, and how often it had reached the disk after all.
+    short: u64 = 0,
+    lucky: u64 = 0,
+}
+
+/// Things happen once in so many ticks, messages or saves.
+@derive(Copy)
+struct Trouble { stop: u64, back: u64, lose: u64, cut: u64, fault: u64, snapshot: u64 }
+
+fn config(size: u64, i: u64, seed: u64, snapshot_bytes: u64) -> raft.Config {
+    raft.Config { id: i + 1, voters: [v + 1 for v in 0..size], seed, batch_bytes: 100, snapshot_bytes }
+}
+
+/// Makes the next few things that change the disk go wrong, perhaps.
+fn arm(b: Trouble, mut t: std.Tape) needs { Sim } fails { std.sys.IoError } {
+    if t.pick(b.cut) == 1 { cut(1 + t.pick(5), t.pick(2) == 1)? }
+    if t.pick(b.fault) == 1 {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1 + t.pick(3), space: 0, drop_dirty_on_sync_eio: t.pick(2) == 1 })
+    }
+}
+
+/// Stops a server. If the power went, or goes now, what wasn't flushed is lost.
+fn Group.stop(mut g: Group, i: u64, mut t: std.Tape) needs { Sim } fails { std.sys.IoError } {
+    let power = t.pick(2) == 1
+    if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } && hit { power = true }
+    if g.servers[i].held is .Some(h) && !power { pick_up(h).close() }
+    g.servers[i].held = .None
+    if power { std.sim.Disk.crash(t.draw<u64>()) }
+}
+
+/// Things work again.
+fn disarm() needs { Sim } fails { std.sys.IoError } {
+    cut(0, false)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+}
+
+fn Group.start(mut g: Group, i: u64, chaos: bool, mut t: std.Tape) needs { Sim } fails { std.sys.IoError } {
+    if chaos { arm(g.trouble, mut t)? }
+    let found: Option<raft.Saved> = .None
+    match try { Disk.open("s", i + 1)? } {
+        .Ok((d, saved)) => {
+            found = .Some(saved)
+            g.servers[i].held = .Some(put_down(move d))
+        },
+        .Err(e) => {
+            if !(e is .Io(_)) { g.wrong = "what's on disk can't be read" }
+            g.stop(i, mut t)?
+        },
+    }
+    disarm()?
+    let .Some(saved) = found else { return }
+    let s = std.mem.take(mut g.servers[i].maybe)
+    if s == .Some(saved.clone()) && saved != g.servers[i].kept { g.lucky += 1 } else if saved != g.servers[i].kept { g.wrong = "a save got lost" }
+    g.servers[i].kept = saved.clone()
+    g.servers[i].count = 0
+    g.servers[i].hash = 0
+    match try { raft.Node.new(config(g.servers.len(), i, g.now, g.trouble.snapshot), move saved)? } {
+        .Ok(n) => g.servers[i].node = n.clone(),
+        .Err(_) => g.wrong = "a server can't start with what it saved",
+    }
+}
+
+/// Saves what there is to save. Returns whether the server is still up.
+fn Group.save(mut g: Group, i: u64, chaos: bool, mut t: std.Tape) -> bool needs { Sim } fails { std.sys.IoError, std.Malformed } {
+    while g.servers[i].node.to_save() is .Some(u) {
+        if chaos { arm(g.trouble, mut t)? }
+        let next = g.servers[i].kept.clone()
+        next.apply(u)?
+        let .Some(h) = g.servers[i].held else { return false }
+        let d = pick_up(h)
+        let r = try { d.save(u)? }
+        g.servers[i].held = .Some(put_down(move d))
+        if r.is_err() {
+            g.short += 1
+            g.servers[i].maybe = .Some(next)
+            g.stop(i, mut t)?
+            disarm()?
+            return false
+        }
+        disarm()?
+        g.servers[i].kept = move next
+        g.servers[i].node.saved(u)
+    }
+    true
+}
+
+fn Group.step(mut g: Group, shelf: std.sync.Shared<std.sync.Mutex<Disks>>, chaos: bool, mut t: std.Tape) needs { Sim } fails { std.sys.IoError, std.Malformed } {
+    g.now += 1
+    let later: Vec<Flying> = []
+    for f in g.flying {
+        let i = f.m.to - 1
+        if f.due > g.now { later.push(Flying { due: f.due, m: f.m.clone() }) } else if g.servers[i].held.is_some() { g.servers[i].node.receive(f.m) }
+    }
+    g.flying = move later
+    for i in 0..g.servers.len() {
+        turn_to(shelf, i)
+        if g.servers[i].held.is_none() {
+            if !chaos || t.pick(g.trouble.back) == 1 { g.start(i, chaos, mut t)? }
+            continue
+        }
+        if chaos && t.pick(g.trouble.stop) == 1 { g.stop(i, mut t)?; continue }
+        g.servers[i].node.tick()
+        if g.servers[i].node.role() == raft.Role.Leader && t.pick(3) == 1 {
+            g.proposed += 1
+            let text = "${g.proposed}"
+            let _ = try { g.servers[i].node.propose(raw(text))? }
+        }
+        if !g.save(i, chaos, mut t)? { continue }
+        for m in g.servers[i].node.take_messages() {
+            if chaos && t.pick(g.trouble.lose) == 1 { continue }
+            g.flying.push(Flying { due: g.now + 1 + if chaos { t.pick(4) } else { 0 }, m: m.clone() })
+        }
+        g.hand_out(i)
+        if g.servers[i].node.wants_snapshot() {
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(g.servers[i].count)
+            b.push_u64_le(g.servers[i].hash)
+            g.servers[i].node.snapshot(b.into_vec())
+        }
+    }
+}
+
+fn Group.hand_out(mut g: Group, i: u64) {
+    for c in g.servers[i].node.take_committed() {
+        match c {
+            .Snapshot { data, .. } => {
+                g.servers[i].count = std.bytes.load_u64_le(data, 0)
+                g.servers[i].hash = std.bytes.load_u64_le(data, 8)
+            },
+            .Entry { place, data } => {
+                let k = g.servers[i].count
+                let here = (place, std.text.from_utf8_lossy(data))
+                g.servers[i].count += 1
+                g.servers[i].hash = std.hash.wyhash(here.1, g.servers[i].hash)
+                if k == g.agreed.len() { g.agreed.push(here) } else if k > g.agreed.len() || g.agreed[k] != here { g.wrong = "two entries in one place" }
+            },
+        }
+    }
+}
+
+/// Puts a group through trouble, then lets it recover. Returns it with what went wrong.
+fn trial(mut t: std.Tape, size: u64) -> Group fails { std.sys.IoError, std.Malformed } {
+    let shelf = std.sync.Shared.new_mutex<Disks>(Disks { using: 0, all: [std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }) for _ in 0..size] })
+    defer std.sync.Shared.release_mutex(move shelf)
+    let g = Group { trouble: Trouble {
+        stop: 20 + t.pick(200), back: 2 + t.pick(20), lose: 2 + t.pick(20), cut: 2 + t.pick(60), fault: 2 + t.pick(60), snapshot: 40 + t.pick(500),
+    } }
+    provide { Pick(shelf), std.sys.SimFs } {
+        for i in 0..size { g.servers.push(Server { node: raft.Node.new(config(size, i, 0, 0), raft.Saved {}) ?? fail std.Malformed { at: i } }) }
+        for _ in 0..500 { g.step(shelf, true, mut t)? }
+        let before = g.agreed.len()
+        for _ in 0..300 { g.step(shelf, false, mut t)? }
+        if g.agreed.len() < before + 10 && g.wrong == "" { g.wrong = "nothing gets committed" }
+        for s in g.servers {
+            if s.count < before && g.wrong == "" { g.wrong = "a server lacks what was committed" }
+            let hash: u64 = 0
+            for a in g.agreed[..std.num.min(s.count, g.agreed.len())] { hash = std.hash.wyhash(a.1, hash) }
+            if hash != s.hash && g.wrong == "" { g.wrong = "a server made something else" }
+        }
+    }
+    g
+}
+
+test "a group whose disks lose power or fail loses nothing that was committed" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let sizes: [u64; 3] = [3, 5, 1]
+        let size = sizes[t.pick(3)]
+        let g: Option<Group> = try { trial(mut t, size)? }
+        if g is .Some(done) { done.wrong == "" } else { false }
+    }
+}

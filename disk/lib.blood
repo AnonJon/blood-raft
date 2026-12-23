@@ -1,0 +1,251 @@
+/// Keeps what a `raft` server has to remember in a folder, so that it survives a crash or a power cut.
+///
+/// The folder holds one file with everything in it, `raft.log`. Each save adds one record to it. A
+/// snapshot starts a new file, `raft.new`, which then takes the place of the old one. `raft.lock` is
+/// empty, and keeps others out.
+namespace raft.disk
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Another program, or another part of this one, has the folder open.
+    InUse,
+    /// The folder belongs to the server `id`.
+    Other { id: u64 },
+    /// The file isn't what was written to it: from byte `at` on, it can't be read, and that isn't
+    /// because of a crash. Don't start this server with it, since committed entries may be missing.
+    Damaged { at: u64 },
+    /// An earlier save failed, so it isn't known what's on disk. Close this and open it again.
+    Unsure,
+    /// The system couldn't do it.
+    Io { kind: std.sys.IoKind },
+}
+
+/// An open folder. Release it with `close`.
+pub linear struct Disk {
+    priv lock: std.os.Fd,
+    priv file: std.os.Fd,
+    priv dir: str,
+    priv id: u64,
+    /// How long the file is.
+    priv len: u64,
+    priv unsure: bool = false,
+}
+
+/// What a file starts with: this, the server's id, and a checksum of both.
+priv const MAGIC: [u8; 8] = b"raftlog1"
+priv const START: u64 = 20
+
+/// Opens the folder `dir` for server `id`, and reads what's in it. If there's nothing yet, or no
+/// folder, it makes one for a server that never ran.
+///
+/// So a missing folder looks like a new server. If this one has run before, and its folder is gone, it
+/// must not start again under the same id.
+pub fn Disk.open(dir: str, id: u64) -> (Disk, raft.Saved) needs { std.sys.Fs } fails { Error } {
+    let path = "$dir/raft.log"
+    io(try { std.sys.Fs.make_dir_all(dir)? })?
+    let lock = open_file("$dir/raft.lock", .ReadWriteCreate)?
+    errdefer close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        e => fail if e.kind == std.sys.IoKind.WouldBlock { Error.InUse } else { Error.Io(e.kind) },
+    }
+    let saved = raft.Saved {}
+    if io(try { std.sys.Fs.exists(path)? })? {
+        let file = io(try { std.sys.Fs.read(path)? })?
+        saved = read(file, id)?
+    } else {
+        keep_folder(dir)?
+    }
+    // What was just read may not have reached the disk itself, if the last save was cut short. So it's
+    // written again, which also drops what's left of that save.
+    let bytes = whole(id, saved)
+    let file = replace(dir, bytes)?
+    (Disk { lock: move lock, file: move file, dir: dir.clone(), id, len: bytes.len() }, saved)
+}
+
+/// Makes the change `u`, from `raft.Node.to_save`. When it returns, that's safely on disk.
+///
+/// If it fails, what's on disk is either as it was or as it would have been. The server must stop, and
+/// can start again from what `open` returns.
+pub fn Disk.save(mut d: Disk, u: raft.Unsaved) needs { std.sys.Fs } fails { Error } {
+    if d.unsure { fail .Unsure }
+    d.unsure = true
+    if u.snapshot.is_some() {
+        // This covers all there is, so nothing from the old file is needed.
+        let bytes = start_of(d.id)
+        add(mut bytes, u)
+        d.len = bytes.len()
+        let file = replace(d.dir, bytes)?
+        close_quiet(std.mem.replace(mut d.file, move file))
+    } else {
+        let bytes = std.bytes.Bytes.new()
+        add_at(mut bytes, d.len, u)
+        io(try { std.sys.Fs.write_all(d.file, bytes)? })?
+        io(try { std.sys.Fs.sync(d.file, .Stable)? })?
+        d.len += bytes.len()
+    }
+    d.unsure = false
+}
+
+pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
+    let Disk { lock, file, .. } = move d
+    close_quiet(move file)
+    close_quiet(move lock)
+}
+
+/// Puts a file with these bytes in the place of `raft.log`, in one step, and leaves it open at its end.
+priv fn replace(dir: str, bytes: std.bytes.Bytes) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let file = open_file("$dir/raft.new", .Truncate)?
+    errdefer close_quiet(move file)
+    io(try { std.sys.Fs.write_all(file, bytes)? })?
+    io(try { std.sys.Fs.sync(file, .Stable)? })?
+    io(try { std.sys.Fs.rename("$dir/raft.new", "$dir/raft.log")? })?
+    io(try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? })?
+    move file
+}
+
+/// Makes sure that a new folder is still there after a power cut, and those above it. Without it, a
+/// server that has run would look like a new one.
+priv fn keep_folder(dir: str) needs { std.sys.Fs } fails { Error } {
+    let at = io(try { std.sys.Fs.resolve(dir)? })?
+    loop {
+        at = std.path.parent(at) ?? break
+        if at == "" { break }
+        match try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(at))? } {
+            .Ok(_) => {},
+            // `make_dir_all` can't have made a folder that this program may not even look into.
+            .Err(e) => if e.kind != std.sys.IoKind.Denied { fail Error.Io(e.kind) },
+        }
+    }
+}
+
+priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.open(path, how)? } catch { e => fail Error.Io(e.kind) }
+}
+
+/// Everything that matters was flushed before, so it doesn't matter if this fails.
+priv fn close_quiet(move fd: std.os.Fd) needs { std.sys.Fs } { let _done: Option<()> = try { std.sys.Fs.close(move fd)? } }
+
+priv fn io<T>(move r: Result<T, std.sys.IoError>) -> T fails { Error } {
+    match move r { .Ok(v) => v, .Err(e) => fail Error.Io(e.kind) }
+}
+
+// The file is the start, and then records. A record is the length of its content (8 bytes), a checksum
+// (4 bytes), and the content: one `raft.Unsaved`. All numbers are little-endian.
+
+priv const HEAD: u64 = 12
+
+priv fn start_of(id: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MAGIC)
+    out.push_u64_le(id)
+    out.push_u32_le(std.hash.crc32c(out))
+    out
+}
+
+/// A file that holds `s` and nothing else.
+priv fn whole(id: u64, s: raft.Saved) -> std.bytes.Bytes {
+    let out = start_of(id)
+    let keep: u64 = if s.snapshot is .Some(old) { old.place.index } else { 0 }
+    add(mut out, raft.Unsaved { state: s.state, snapshot: s.snapshot.clone(), keep, entries: s.entries.clone() })
+    out
+}
+
+/// Adds a record to a file that's all in `out`.
+priv fn add(mut out: std.bytes.Bytes, u: raft.Unsaved) { add_at(mut out, out.len(), u) }
+
+/// Adds a record that will be at byte `at` of the file.
+priv fn add_at(mut out: std.bytes.Bytes, at: u64, u: raft.Unsaved) {
+    let from = out.len()
+    out.push_u64_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(u.state.term)
+    out.push_byte(if u.state.vote.is_some() { 1 } else { 0 })
+    out.push_u64_le(u.state.vote ?? 0)
+    out.push_u64_le(u.keep)
+    out.push_byte(if u.snapshot.is_some() { 1 } else { 0 })
+    if u.snapshot is .Some(s) {
+        out.push_u64_le(s.place.term)
+        out.push_u64_le(s.data.len())
+        out.push_bytes(s.data)
+    }
+    for e in u.entries {
+        out.push_u64_le(e.term)
+        out.push_byte(if e.data.is_some() { 1 } else { 0 })
+        if e.data is .Some(data) {
+            out.push_u64_le(data.len())
+            out.push_bytes(data)
+        }
+    }
+    let len = out.len() - from - HEAD
+    out.put_u64_le(from, len)
+    out.put_u32_le(from + 8, checksum(at, out.view_range(from + HEAD, out.len())))
+}
+
+/// It includes the record's place in the file, so that a copy of a record inside an entry doesn't look
+/// like one.
+priv fn checksum(at: u64, content: [u8]) -> u32 {
+    let place = std.bytes.Bytes.new()
+    place.push_u64_le(at)
+    place.push_u64_le(content.len)
+    std.hash.crc32c_from(std.hash.crc32c(place), content)
+}
+
+/// The content of the record at `at`, if there's a whole one there.
+priv fn record(file: [u8], at: u64) -> Option<[u8]> {
+    if file.len - at < HEAD { return .None }
+    let len = std.bytes.load_u64_le(file, at)
+    if len > file.len - at - HEAD { return .None }
+    let content = file[at + HEAD..at + HEAD + len]
+    if checksum(at, content) == std.bytes.load_u32_le(file, at + 8) { .Some(content) } else { .None }
+}
+
+/// All that a file holds.
+priv fn read(file: [u8], id: u64) -> raft.Saved fails { Error } {
+    if file.len < START || file[..8] != MAGIC[..] || std.hash.crc32c(file[..16]) != std.bytes.load_u32_le(file, 16) { fail .Damaged(0) }
+    let owner = std.bytes.load_u64_le(file, 8)
+    if owner != id { fail .Other(owner) }
+    let saved = raft.Saved {}
+    let at = START
+    while at < file.len {
+        let Some(content) = record(file, at) else { break }
+        try { saved.apply(parse(content)?)? } catch { std.Malformed { .. } => fail .Damaged(at) }
+        at += HEAD + content.len
+    }
+    // The first record is written along with the start, so it can't be missing.
+    if at == START { fail .Damaged(at) }
+    // Each save waits for the one before it. So a crash can only spoil the last one, and if there's
+    // another after it, something else did.
+    for i in at + 1..file.len { if record(file, i).is_some() { fail .Damaged(at) } }
+    saved
+}
+
+priv fn parse(content: [u8]) -> raft.Unsaved fails { std.Malformed } {
+    let r = std.bytes.Reader.new(content)
+    let term = number(mut r)?
+    let voted = flag(mut r)?
+    let vote = number(mut r)?
+    let keep = number(mut r)?
+    let snapshot: Option<raft.Snapshot> = .None
+    if flag(mut r)? {
+        let place = raft.Place { index: keep, term: number(mut r)? }
+        snapshot = .Some(raft.Snapshot { place, data: bytes(mut r)? })
+    }
+    let entries: Vec<raft.Entry> = []
+    while r.remaining() > 0 {
+        let term = number(mut r)?
+        let data: Option<Vec<u8>> = if flag(mut r)? { .Some(bytes(mut r)?) } else { .None }
+        entries.push(raft.Entry { term, data })
+    }
+    raft.Unsaved { state: raft.State { term, vote: if voted { .Some(vote) } else { .None } }, snapshot, keep, entries }
+}
+
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } { r.u64_le() ?? fail std.Malformed { at: r.pos() } }
+
+priv fn flag(mut r: std.bytes.Reader) -> bool fails { std.Malformed } {
+    match r.u8() { .Some(0) => false, .Some(1) => true, _ => fail std.Malformed { at: r.pos() } }
+}
+
+priv fn bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { std.Malformed } {
+    let len = number(mut r)?
+    match r.take(len) { .Some(b) => std.slice.to_vec<u8>(b), .None => fail std.Malformed { at: r.pos() } }
+}

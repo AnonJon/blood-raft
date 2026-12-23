@@ -1,2 +1,2 @@
-/// `core` is `raft`. It has a folder of its own so that packages beside it can depend on it.
-Workspace { members: ["core"] }
+/// `core` is `raft`, `disk` is `raft.disk`.
+Workspace { members: ["core", "disk"] }
