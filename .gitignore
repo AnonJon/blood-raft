@@ -6,3 +6,6 @@
 *.exp
 *.o
 *.obj
+# The demo, and what its servers keep.
+/raft-demo
+/raft-demo-*

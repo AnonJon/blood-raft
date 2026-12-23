@@ -1,0 +1,372 @@
+/// Runs a whole group and its clients on a simulated network and simulated disks, while servers crash,
+/// lose power, hang and get cut off.
+namespace raft.demo
+
+/// What the simulated machines have. One of them is in use at a time.
+struct Machines {
+    using: u64 = 0,
+    disks: Vec<std.sim.SimFs>,
+    /// Whether what `a` sends to `b` gets there, at `a * 8 + b`.
+    cut: Vec<bool>,
+    /// Connections that a server made: the socket, whose it is, and to which server.
+    dialed: Vec<(i32, u64, u64)> = [],
+}
+
+const PORT: u16 = 5000
+
+priv layer Pick(d: std.sync.Shared<std.sync.Mutex<Machines>>): std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Ok(.Done)
+        std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { got = try { std.sim.sim_fs_run(mut m.disks[m.using], op)? } })
+        got?
+    }
+    fn crash(seed: u64) { std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { std.sim.sim_fs_crash(mut m.disks[m.using], seed) }) }
+    fn crash_from(mut t: std.Tape) { std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { std.sim.sim_fs_crash_from(mut m.disks[m.using], mut t) }) }
+    fn faults(f: std.sim.SimFsFaults) { std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { m.disks[m.using].faults = f; m.disks[m.using].ops = 0 }) }
+    fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) {}
+}
+
+/// Cuts connections as TCP does: nothing gets through, and nothing is lost if it's repaired in time.
+/// The simulated network has its own way, but that one drops bytes and then goes on.
+priv layer Wires(d: std.sync.Shared<std.sync.Mutex<Machines>>): std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let to = (addr.port() - PORT).to_u64()
+        let blocked = false
+        std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { blocked = m.cut[m.using * 8 + to] || m.cut[to * 8 + m.using] })
+        if blocked { fail std.sys.io(std.sys.IoKind.TimedOut, "") }
+        let (fd, ready) = match std.sys.Net.connect_start(addr)? {
+            .Connected { fd } => (move fd, true),
+            .InProgress { fd } => (move fd, false),
+        }
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| {
+            m.dialed.retain { c => c.0 != raw }
+            m.dialed.push((raw, m.using, to))
+        })
+        if ready { .Connected { fd: move fd } } else { .InProgress { fd: move fd } }
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { m.dialed.retain { c => c.0 != raw } })
+        fd
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if is_cut(d, fd.borrow().raw_fd(), true) { fail std.sys.io(std.sys.IoKind.WouldBlock, "") }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if is_cut(d, fd.borrow().raw_fd(), false) { fail std.sys.io(std.sys.IoKind.WouldBlock, "") }
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    ..
+}
+
+fn is_cut(d: std.sync.Shared<std.sync.Mutex<Machines>>, raw: i32, sending: bool) -> bool {
+    let cut = false
+    std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| {
+        for c in m.dialed { if c.0 == raw { cut = if sending { m.cut[c.1 * 8 + c.2] } else { m.cut[c.2 * 8 + c.1] } } }
+    })
+    cut
+}
+
+fn turn_to(d: std.sync.Shared<std.sync.Mutex<Machines>>, i: u64) { std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { m.using = i }) }
+
+priv bundle Sim = { Io, std.sys.Fs, std.sim.Disk }
+
+linear struct Slot {
+    /// None while it's down, else one.
+    server: Vec<Server> = Vec.new_linear<Server>(),
+    /// Until when it hangs.
+    held_until: u64 = 0,
+}
+
+/// A connection with one request on it, that's looked at now and then. The real client waits instead.
+linear struct Call { fd: std.os.Fd, session: yamux.Session, stream: u32, ask: Vec<u8>, at: u64 = 0, back: std.bytes.Bytes }
+
+fn Call.start(port: u16, bytes: [u8]) -> Call needs { Io } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let session = yamux.Session.client()
+    let stream = session.open() ?? 0
+    Call { fd: move fd, session, stream, ask: std.slice.to_vec<u8>(bytes), back: std.bytes.Bytes.new() }
+}
+
+fn Call.close(move c: Call) needs { Io } {
+    let Call { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Whether the answer is all there. Fails once it can't come anymore.
+fn Call.look(mut c: Call) -> bool needs { Io } fails { std.sys.IoError } {
+    if c.at < c.ask.len() {
+        c.at += c.session.write(c.stream, c.ask.view_of()[c.at..]) ?? 0
+        if c.at == c.ask.len() { c.session.finish(c.stream) ?? () }
+    }
+    let out = c.session.outgoing()
+    if out.len() > 0 {
+        let n = try { std.sys.Net.send_vectored2(c.fd, out, [])? } catch { e => if e.kind == .WouldBlock { 0 } else { fail e } }
+        c.session.sent(n)
+    }
+    let bytes = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(c.fd, mut bytes, 65536)? } catch { e => if e.kind == .WouldBlock { return false } else { fail e } }
+    if n == 0 { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "") }
+    if (try c.session.receive(bytes)).is_err() { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    while c.session.next_event() is .Some(event) {
+        match event {
+            .Readable(id) => { let _ = c.session.read(id, mut c.back, 1 << 30) ?? 0 },
+            .Finished(_) => return true,
+            .Reset(_) => fail std.sys.io(std.sys.IoKind.UnexpectedEof, ""),
+            _ => {},
+        }
+    }
+    false
+}
+
+linear struct Caller {
+    /// One at most.
+    call: Vec<Call> = Vec.new_linear<Call>(),
+    at: u64 = 0,
+    id: u64 = 0,
+    /// Its request, in `ops`.
+    op: Option<u64> = .None,
+    /// When the server has had long enough, and when the client gives up.
+    hurry: u64 = 0,
+    until: u64 = 0,
+}
+
+struct World {
+    size: u64,
+    moment: u64 = 0,
+    ops: Vec<Op> = [],
+    wrong: str = "",
+    /// How much happened, to see that a test does what it's meant to.
+    crashes: u64 = 0,
+    cuts: u64 = 0,
+    hangs: u64 = 0,
+    unsaved: u64 = 0,
+    leaders: Set<u64> = Set.new<u64>(),
+}
+
+fn moment(mut w: World) -> u64 { w.moment += 1; w.moment }
+
+fn options(size: u64, i: u64, seed: u64) -> Options {
+    Options {
+        id: i + 1,
+        servers: [std.sys.SocketAddr.localhost(PORT + v.to_u16()) for v in 0..size],
+        dir: "s",
+        snapshot_bytes: 600,
+        seed,
+    }
+}
+
+const KEYS: u64 = 5
+
+fn command(mut t: std.Tape, n: u64) -> Command {
+    let key = "k${t.pick(KEYS)}"
+    match t.pick(8) {
+        0 | 1 => .Get(key),
+        2 | 3 => .Set { key, value: "$n" },
+        4 => .Delete(key),
+        _ => .Add { key, by: 1 + t.pick(3).to_i64() },
+    }
+}
+
+/// Lets a client do its next bit.
+fn Caller.step(mut c: Caller, mut w: World, now: u64, mut t: std.Tape, most: u64) needs { Sim } {
+    let .Some(k) = c.op else {
+        if w.ops.len() >= most || t.pick(10) != 1 { return }
+        c.op = .Some(w.ops.len())
+        c.id = t.draw<u64>()
+        c.until = now + 10000 * MS
+        let from = moment(mut w)
+        w.ops.push(Op { command: command(mut t, w.ops.len()), from })
+        return
+    }
+    if c.call.is_empty_linear() {
+        if now >= c.until {
+            c.op = .None
+            return
+        }
+        if now < c.hurry { return }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_byte(REQUEST)
+        bytes.push_bytes(Request { id: c.id, command: w.ops[k].command.clone() }.to_bytes())
+        c.hurry = now + 2000 * MS
+        match try { Call.start(PORT + c.at.to_u16(), bytes)? } {
+            .Ok(call) => c.call.push(move call),
+            .Err(_) => c.next(w, now),
+        }
+        return
+    }
+    let looked = try { c.call[0].look()? }
+    let whole = looked is .Ok(done) && done
+    if looked.is_ok() && !whole && now < c.hurry { return }
+    let a: Option<Answer> = if whole { again_answer(c.call[0].back.view_of()) } else { .None }
+    c.hang_up()
+    match a {
+        .Some(.Ask(.Some(server))) => {
+            c.at = server - 1
+            c.hurry = now + 50 * MS
+        },
+        .Some(.Unsure) => { c.hurry = now + 50 * MS },
+        .Some(.Ask(.None)) | .None => c.next(w, now),
+        .Some(told) => {
+            w.ops[k].done = .Some((moment(mut w), told))
+            c.op = .None
+            c.hurry = 0
+        },
+    }
+}
+
+fn Caller.next(mut c: Caller, w: World, now: u64) {
+    c.at = (c.at + 1) % w.size
+    c.hurry = now + 50 * MS
+}
+
+fn Caller.hang_up(mut c: Caller) needs { Io } {
+    let old = std.mem.replace(mut c.call, Vec.new_linear<Call>())
+    old.drain_with { move call => Call.close(move call) }
+}
+
+/// How often things go wrong: once in so many turns.
+@derive(Copy)
+struct Rates { crash: u64, back: u64, cut: u64, repair: u64, hang: u64, disk: u64 }
+
+/// Stops a server, and loses what wasn't flushed if `power` goes too.
+fn Slot.stop(mut s: Slot, mut w: World, power: bool, mut t: std.Tape) needs { Sim } {
+    let old = std.mem.replace(mut s.server, Vec.new_linear<Server>())
+    w.crashes += old.len_linear()
+    old.drain_with { move server => Server.close(move server) }
+    if power { std.sim.Disk.crash(t.draw<u64>()) }
+    let _ = try { std.sim.Disk.run(.Cut { at: 0, before: false })? }
+}
+
+/// One turn of one server.
+fn Slot.step(mut s: Slot, mut w: World, i: u64, now: u64, chaos: Option<Rates>, mut t: std.Tape) needs { Sim } {
+    if s.server.is_empty_linear() {
+        let start = if chaos is .Some(r) { t.pick(r.back) == 1 } else { true }
+        if start {
+            match try { Server.open(options(w.size, i, t.draw<u64>()))? } {
+                .Ok(server) => s.server.push(move server),
+                .Err(e) => { w.wrong = "server $i can't start: $e" },
+            }
+        }
+        return
+    }
+    if chaos is .Some(r) {
+        if t.pick(r.crash) == 1 { return s.stop(mut w, t.pick(2) == 1, mut t) }
+        if t.pick(r.hang) == 1 {
+            s.held_until = now + t.pick(3000) * MS
+            w.hangs += 1
+        }
+        // The power goes during one of the next changes to the disk.
+        if t.pick(r.disk) == 1 { let _ = try { std.sim.Disk.run(.Cut { at: 1 + t.pick(6), before: t.pick(2) == 1 })? } }
+    }
+    if now < s.held_until && chaos.is_some() { return }
+    let failed: Option<Error> = (try s.server[0].turn(std.time.millis(0))).err()
+    if s.server[0].status().role == raft.Role.Leader { let _ = w.leaders.insert(s.server[0].status().term * 8 + i) }
+    if failed is .Some(e) {
+        if !(e is .Disk(.Io(_))) { w.wrong = "server $i failed: $e" }
+        w.unsaved += 1
+        s.stop(mut w, true, mut t)
+    }
+}
+
+fn play(shelf: std.sync.Shared<std.sync.Mutex<Machines>>, mut w: World, r: Rates, mut t: std.Tape) needs { Sim, std.sim.ClockCtrl, std.sim.NetCtrl, std.sim.TapeCtrl } {
+    let size = w.size
+    provide { Wires(shelf) } {
+        std.sim.Env.seed(t.draw<u64>())
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: t.pick(2) == 1, eagain_one_in: 20, reset_one_in: 500 + t.pick(3000), base_delay_ns: 500000, max_jitter_ns: t.pick(20) * MS })
+        let slots = Vec.new_linear<Slot>()
+        for _ in 0..size { slots.push(Slot {}) }
+        let callers = Vec.new_linear<Caller>()
+        for c in 0..4 { callers.push(Caller { at: c % size }) }
+        let turns: u64 = 0
+        let calm: u64 = 0
+        // First trouble, then time to recover.
+        while turns < 2000 || (calm < 3000 && w.wrong == "") {
+            let trouble: Option<Rates> = if turns < 2000 { .Some(r) } else { .None }
+            if turns == 2000 { std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 500000 }) }
+            std.sync.Shared.with_mutex<Machines, ()>(shelf, |mut m: Machines| {
+                for a in 0..size { for b in 0..size {
+                    let k = a * 8 + b
+                    if trouble.is_none() { m.cut[k] = false } else if m.cut[k] { m.cut[k] = t.pick(r.repair) != 1 } else if a != b && t.pick(r.cut * size) == 1 {
+                        m.cut[k] = true
+                        w.cuts += 1
+                    }
+                } }
+            })
+            let now = std.sys.Clock.now()
+            for i in 0..size {
+                turn_to(shelf, i)
+                slots[i].step(mut w, i, now, trouble, mut t)
+            }
+            for c in mut callers { c.step(mut w, now, mut t, if trouble.is_some() { 150 } else { 170 }) }
+            std.sim.Env.advance(std.time.millis(10))
+            turns += 1
+            if turns < 2000 { continue }
+            calm += 1
+            // Done once everything was answered, new requests too, and all servers hold the same.
+            if w.ops.len() == 170 && all_idle(callers) && all_same(slots) { break }
+        }
+        if calm >= 3000 && w.wrong == "" { w.wrong = "the group doesn't recover: ${w.ops.len()} requests" }
+        callers.drain_with { move c =>
+            c.hang_up()
+            let Caller { call, .. } = move c
+            call.drain_with { move left => Call.close(move left) }
+        }
+        slots.drain_with { move s =>
+            let Slot { server, .. } = move s
+            server.drain_with { move up => Server.close(move up) }
+        }
+    }
+}
+
+/// Puts a group through trouble, then lets it recover. Returns what happened, and what went wrong.
+fn trial(mut t: std.Tape, size: u64) -> World {
+    let shelf = std.sync.Shared.new_mutex<Machines>(Machines { cut: [false for _ in 0..64], disks: [std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }) for _ in 0..size] })
+    defer std.sync.Shared.release_mutex(move shelf)
+    let w = World { size }
+    let r = Rates { crash: 100 + t.pick(1000), back: 2 + t.pick(100), cut: 50 + t.pick(500), repair: 20 + t.pick(300), hang: 100 + t.pick(1000), disk: 50 + t.pick(500) }
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        provide { std.sim.NetEnv, Pick(shelf), std.sys.SimFs } { play(shelf, mut w, r, mut t) }
+    }
+    for k in 0..KEYS {
+        let key = "k$k"
+        let about: Vec<Op> = []
+        for o in w.ops { if key_of(o.command) == key { about.push(Op { command: o.command.clone(), from: o.from, done: o.done.clone() }) } }
+        // More than that can't be checked. It's rare.
+        if about.len() <= 64 && !makes_sense(about) && w.wrong == "" { w.wrong = "wrong answers about $key" }
+    }
+    w
+}
+
+fn key_of(c: Command) -> str { match c { .Get(key) | .Set { key, .. } | .Delete(key) | .Add { key, .. } => key.clone() } }
+
+fn all_idle(callers: Vec<Caller>) -> bool {
+    let idle = true
+    callers.for_each { c => if c.op.is_some() { idle = false } }
+    idle
+}
+
+fn all_same(slots: Vec<Slot>) -> bool {
+    let first: Option<Vec<u8>> = .None
+    let same = true
+    slots.for_each { s =>
+        if s.server.is_empty_linear() { same = false } else {
+            let bytes = s.server[0].store.to_bytes().into_vec()
+            if first.is_none() { first = .Some(bytes) } else if first != .Some(bytes) { same = false }
+        }
+    }
+    same
+}
+
+test "clients get right answers while servers crash, lose power, hang and get cut off" (seed: u64) {
+    verify.property(seed: seed, trials: 50) { mut t =>
+        let sizes: [u64; 3] = [3, 5, 1]
+        let size = sizes[t.pick(3)]
+        trial(mut t, size).wrong == ""
+    }
+}

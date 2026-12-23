@@ -1,0 +1,57 @@
+/// Asks a group of servers for something, whichever of them leads.
+namespace raft.demo
+
+/// No server that leads answered in time. A change may have been made or not, and may still be.
+@derive(Copy, Eq, Show)
+pub struct NoAnswer {}
+
+pub struct Client {
+    pub servers: Vec<std.sys.SocketAddr>,
+    /// Which of `servers` to try next, counted from 0. It stays on the one that answered last.
+    priv at: u64 = 0,
+}
+
+/// How long one server gets before the next one is tried.
+priv const TRY: u64 = 2000 * MS
+
+fn random() -> u64 needs { std.sys.Random } fails { std.os.Errno } { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) }
+
+/// Asks until a leader answers. A server that fails halfway may have made the change, so it's asked for
+/// again with the same id, and isn't made twice.
+pub fn Client.ask(mut c: Client, command: Command, within: std.time.Duration) -> Answer needs { Io, std.sys.Random } fails { NoAnswer } {
+    let id = random() ?? fail NoAnswer {}
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(REQUEST)
+    bytes.push_bytes(Request { id, command: command.clone() }.to_bytes())
+    let until = std.sys.Clock.now() + within.ns.to_u64()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail NoAnswer {} }
+        let got: Option<Answer> = try { Answer.from_bytes(exchange(c.servers[c.at], bytes, std.num.min(TRY, until - now))?)? }
+        match got {
+            .Some(.Ask(.Some(server))) if server <= c.servers.len() => { c.at = server - 1 },
+            .Some(.Unsure) => {},
+            .Some(.Ask(_)) | .None => { c.at = (c.at + 1) % c.servers.len() },
+            .Some(a) => return a,
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// How things stand as one server sees them, or `None` if it can't be reached.
+pub fn status_of(server: std.sys.SocketAddr) -> Option<Status> needs { Io } {
+    try { Status.from_bytes(exchange(server, [STATUS], 1000 * MS)?)? }
+}
+
+/// Sends `bytes` on a stream of its own, and returns all that comes back.
+priv fn exchange(server: std.sys.SocketAddr, bytes: [u8], within: u64) -> std.bytes.Bytes needs { Io } fails { std.sys.IoError, yamux.tcp.Error } {
+    let limit = std.time.Duration { ns: within.to_i64() }
+    let conn = yamux.tcp.connect(server, yamux.tcp.Options { patience: limit })?
+    defer yamux.tcp.Conn.close(move conn)
+    let stream = conn.open_stream()?
+    conn.write(stream, bytes, .Some(limit))?
+    conn.finish(stream)?
+    let back = std.bytes.Bytes.new()
+    while conn.read(stream, mut back, 65536, .Some(limit))? > 0 {}
+    back
+}

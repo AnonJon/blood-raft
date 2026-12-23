@@ -1,0 +1,282 @@
+/// One connection of a server, to another server or a client, that never waits.
+///
+/// `yamux.tcp` handles one connection, and waits for it. A server has many, and has to wait for all of
+/// them at once, so it runs the `yamux` protocol over its own sockets.
+namespace raft.demo
+
+bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Most that's received at a time.
+priv const CHUNK: u64 = 65536
+/// With this much waiting to be sent, nothing more is received until the other side takes some.
+priv const BACKLOG: u64 = 1048576
+/// The longest message.
+const MAX_LEN: u64 = 4194304
+/// The longest [[Request]] a client may send, so that a message always has room for one.
+const MAX_COMMAND: u64 = 1048576
+/// With this much waiting to be sent, more messages to that server are dropped. Raft sends
+/// them again.
+priv const MAX_WAITING: u64 = 8388608
+
+/// Nanoseconds in a millisecond.
+const MS: u64 = 1000000
+/// How long to wait for a connection to be made.
+priv const DIAL: u64 = 1000 * MS
+/// Ping after hearing nothing for this long, and give up after hearing nothing for `SILENT`.
+priv const QUIET: u64 = 1000 * MS
+priv const SILENT: u64 = 4000 * MS
+
+/// What the first byte of a stream says about the rest.
+///
+/// After this one come the group's fingerprint and then messages, each with its length before it.
+const MESSAGES: u8 = 1
+/// After this one comes a [[Request]]. The answer comes back on the same stream.
+const REQUEST: u8 = 2
+/// This is all there is. A [[Status]] comes back.
+const STATUS: u8 = 3
+
+/// Something that arrived.
+enum Arrival {
+    Message { m: raft.Message },
+    Request { stream: u32, r: Request },
+    Status { stream: u32 },
+    /// Another server was started with other servers in its list.
+    OtherGroup,
+}
+
+/// What arrived on a stream and wasn't used yet.
+struct Inbox { stream: u32, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), greeted: bool = false }
+
+/// What has to go out on a stream.
+struct Outbox { stream: u32, bytes: std.bytes.Bytes, at: u64 = 0, last: bool }
+
+linear struct Link {
+    priv fd: std.os.Fd,
+    /// Tells it apart from every other link the server ever had.
+    key: u64,
+    /// Which server it was made to. `None` if it came from outside.
+    peer: Option<u64>,
+    priv dialing: bool,
+    session: yamux.Session,
+    watching: std.sys.Interest,
+    inboxes: Vec<Inbox> = [],
+    outboxes: Vec<Outbox> = [],
+    /// When it was made, or last heard from.
+    priv heard: u64,
+    priv pinged: bool = false,
+    dead: bool = false,
+}
+
+fn token(key: u64) -> std.sys.Token { std.sys.Token { raw: key } }
+
+/// Takes over a socket that somebody else dialed.
+fn Link.accepted(move fd: std.os.Fd, key: u64, mut poller: std.sys.Poller) -> Link needs { Io } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let watching = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), token(key), watching)?
+    let session = yamux.Session.with_config(.Server, yamux.Config { max_streams: 64 })
+    Link { fd: move fd, key, peer: .None, dialing: false, session, watching, heard: std.sys.Clock.now() }
+}
+
+/// Starts to dial the server `peer`. Messages to it can be queued at once.
+fn Link.dial(peer: u64, addr: std.sys.SocketAddr, group: u64, key: u64, mut poller: std.sys.Poller) -> Link needs { Io } fails { std.sys.IoError } {
+    let (fd, dialing) = match std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => (move fd, false),
+        .InProgress { fd } => (move fd, true),
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let watching = std.sys.Interest.of(.Writable)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), token(key), watching)?
+    let session = yamux.Session.with_config(.Client, yamux.Config { max_streams: 0 })
+    let stream = session.open() ?? fail std.sys.io_of(std.os.EINVAL, "")
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(MESSAGES)
+    hello.push_u64_le(group)
+    let outboxes: Vec<Outbox> = [Outbox { stream, bytes: hello, last: false }]
+    Link { fd: move fd, key, peer: .Some(peer), dialing, session, watching, outboxes, heard: std.sys.Clock.now() }
+}
+
+fn Link.close(move l: Link, mut poller: std.sys.Poller) needs { Io } {
+    let Link { fd, .. } = move l
+    let _gone: Option<()> = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Queues a message for the server at the other end, or drops it if that one takes too little.
+fn Link.send(mut l: Link, m: raft.Message) {
+    if l.outboxes.is_empty() { return }
+    if l.waiting() > MAX_WAITING { return }
+    let bytes = m.to_bytes()
+    l.outboxes[0].bytes.push_u64_le(bytes.len())
+    l.outboxes[0].bytes.push_bytes(bytes)
+}
+
+/// How many bytes are waiting to be sent.
+fn Link.waiting(l: Link) -> u64 {
+    let n = l.session.outgoing().len()
+    for o in l.outboxes { n += o.bytes.len() - o.at }
+    n
+}
+
+/// Queues the whole answer to a request.
+fn Link.reply(mut l: Link, stream: u32, move bytes: std.bytes.Bytes) { l.outboxes.push(Outbox { stream, bytes, last: true }) }
+
+/// Finishes dialing, and takes in what has arrived. Call it when the socket is ready.
+fn Link.pull(mut l: Link, group: u64) -> Vec<Arrival> needs { Io } {
+    let got: Vec<Arrival> = []
+    if l.dialing {
+        if (try std.sys.Net.connect_finish(l.fd)).is_err() { l.dead = true }
+        l.dialing = false
+        l.heard = std.sys.Clock.now()
+        return got
+    }
+    if l.dead || l.session.outgoing().len() >= BACKLOG { return got }
+    let bytes = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(l.fd, mut bytes, CHUNK)? } catch {
+        e => {
+            if e.kind != std.sys.IoKind.WouldBlock { l.dead = true }
+            return got
+        },
+    }
+    if n == 0 {
+        l.dead = true
+        return got
+    }
+    l.heard = std.sys.Clock.now()
+    l.pinged = false
+    // What came before the mistake is still good.
+    if (try l.session.receive(bytes)).is_err() { l.dead = true }
+    while l.session.next_event() is .Some(event) {
+        match event {
+            .Opened(stream) => l.inboxes.push(Inbox { stream }),
+            .Readable(stream) => l.take(stream, group, mut got),
+            .Finished(stream) => l.finished(stream, mut got),
+            .Reset(stream) => {
+                l.forget(stream)
+                l.outboxes.retain { o => o.stream != stream }
+                // Without its stream, a link to another server is no use.
+                if l.peer.is_some() { l.dead = true }
+            },
+            .Writable(_) | .Pong(_) | .GoAway(_) => {},
+        }
+    }
+    got
+}
+
+priv fn Link.inbox(l: Link, stream: u32) -> Option<u64> { l.inboxes.find_index { b => b.stream == stream } }
+
+priv fn Link.forget(mut l: Link, stream: u32) { l.inboxes.retain { b => b.stream != stream } }
+
+/// Refuses the rest of a stream.
+fn Link.refuse(mut l: Link, stream: u32) {
+    let _gone: Option<()> = try { l.session.reset(stream)? }
+    l.forget(stream)
+}
+
+/// Reads what arrived on a stream, and the messages in it.
+priv fn Link.take(mut l: Link, stream: u32, group: u64, mut got: Vec<Arrival>) {
+    let .Some(i) = l.inbox(stream) else { return }
+    let _ = l.session.read(stream, mut l.inboxes[i].bytes, MAX_LEN) ?? 0
+    let len = l.inboxes[i].bytes.len()
+    if len == 0 { return }
+    if !l.inboxes[i].greeted && l.inboxes[i].bytes.view_of()[0] != MESSAGES {
+        if len > MAX_COMMAND + 1 { l.refuse(stream) }
+        return
+    }
+    let used = try { l.inboxes[i].messages(group, mut got)? } catch { std.Malformed { .. } => {
+        l.dead = true
+        return
+    } }
+    if used > 0 { l.inboxes[i].bytes = std.bytes.Bytes.from_vec(std.slice.to_vec<u8>(l.inboxes[i].bytes.view_of()[used..])) }
+}
+
+/// Moves the whole messages to `got`, and returns how many bytes they were.
+priv fn Inbox.messages(mut b: Inbox, group: u64, mut got: Vec<Arrival>) -> u64 fails { std.Malformed } {
+    let at: u64 = 0
+    if !b.greeted {
+        if b.bytes.len() < 9 { return 0 }
+        if std.bytes.load_u64_le(b.bytes, 1) != group {
+            got.push(.OtherGroup)
+            fail std.Malformed { at: 1 }
+        }
+        b.greeted = true
+        at = 9
+    }
+    while b.bytes.len() - at >= 8 {
+        let len = std.bytes.load_u64_le(b.bytes, at)
+        if len > MAX_LEN { fail std.Malformed { at } }
+        if b.bytes.len() - at - 8 < len { break }
+        got.push(.Message(raft.Message.from_bytes(b.bytes.view_of()[at + 8..at + 8 + len])?))
+        at += 8 + len
+    }
+    at
+}
+
+/// The other side is done with a stream, so if that was a request, it's whole.
+priv fn Link.finished(mut l: Link, stream: u32, mut got: Vec<Arrival>) {
+    let .Some(i) = l.inbox(stream) else { return }
+    let b = l.inboxes[i].bytes.clone()
+    if l.inboxes[i].greeted || b.len() == 0 { return l.refuse(stream) }
+    let kind = b.view_of()[0]
+    let r: Option<Request> = if kind == REQUEST { try { Request.from_bytes(b.view_of()[1..])? } } else { .None }
+    if r is .Some(whole) {
+        got.push(.Request { stream, r: whole.clone() })
+    } else if kind == STATUS && b.len() == 1 {
+        got.push(.Status(stream))
+    } else {
+        return l.refuse(stream)
+    }
+    l.forget(stream)
+}
+
+/// Sends as much as the socket takes, and notices when the other side is gone. Call it once per turn.
+fn Link.push(mut l: Link, mut poller: std.sys.Poller, now: u64) needs { Io } {
+    if l.dead { return }
+    let quiet = now - std.num.min(now, l.heard)
+    if quiet >= if l.dialing { DIAL } else { SILENT } {
+        l.dead = true
+        return
+    }
+    if !l.dialing {
+        if quiet >= QUIET && !l.pinged {
+            let _ = l.session.ping()
+            l.pinged = true
+        }
+        if (try l.push_all()).is_err() {
+            l.dead = true
+            return
+        }
+    }
+    let waiting = l.session.outgoing().len()
+    let want = std.sys.Interest.empty()
+    if !l.dialing && waiting < BACKLOG { want = want.with(.Readable) }
+    if l.dialing || waiting > 0 { want = want.with(.Writable) }
+    if want == l.watching { return }
+    l.watching = want
+    if (try std.sys.Poll.modify_fd(mut poller, l.fd.borrow(), token(l.key), want)).is_err() { l.dead = true }
+}
+
+priv fn Link.push_all(mut l: Link) needs { Io } fails { std.sys.IoError } {
+    loop {
+        l.fill()
+        let out = l.session.outgoing()
+        if out.len() == 0 { return }
+        let n = try { std.sys.Net.send_vectored2(l.fd, out, [])? } catch { e => if e.kind == .WouldBlock { 0 } else { fail e } }
+        if n == 0 { return }
+        l.session.sent(n)
+    }
+}
+
+/// Hands the session what it has room for.
+priv fn Link.fill(mut l: Link) {
+    for o in mut l.outboxes {
+        if l.session.outgoing().len() >= BACKLOG { break }
+        // If the stream is gone, nobody is waiting for this.
+        o.at += l.session.write(o.stream, o.bytes.view_of()[o.at..]) ?? o.bytes.len() - o.at
+        if o.at < o.bytes.len() { continue }
+        o.at = 0
+        o.bytes.clear()
+        if o.last { let _gone: Option<()> = try { l.session.finish(o.stream)? } }
+    }
+    l.outboxes.retain { o => !o.last || o.bytes.len() > 0 }
+}

@@ -1,0 +1,50 @@
+namespace raft
+
+fn random_data(mut t: std.Tape) -> Vec<u8> { [t.pick(256).to_u8() for _ in 0..t.pick(5)] }
+
+fn random_body(mut t: std.Tape) -> Body {
+    let (a, b, c) = (t.draw<u64>(), t.pick(9), t.pick(300))
+    match t.pick(8) {
+        0 => .AskVote { last_index: a, last_term: b },
+        1 => .Vote(b > 4),
+        2 => {
+            let entries: Vec<Entry> = []
+            for _ in 0..t.pick(4) {
+                let data: Option<Vec<u8>> = if t.pick(3) == 0 { .None } else { .Some(random_data(mut t)) }
+                entries.push(Entry { term: t.pick(9), data })
+            }
+            .Append { prev_index: a, prev_term: b, entries, committed: c }
+        },
+        3 => .Appended(a),
+        4 => .Missing(a),
+        5 => .Snapshot { place: Place { index: a, term: b }, at: c, data: random_data(mut t), last: b > 4 },
+        6 => .Received { index: a, bytes: c },
+        _ => .Outdated,
+    }
+}
+
+fn random_message(mut t: std.Tape) -> Message { Message { from: t.draw<u64>(), to: t.pick(9), term: t.pick(9), body: random_body(mut t) } }
+
+fn back(bytes: [u8]) -> Option<Message> { try { Message.from_bytes(bytes)? } }
+
+test "a message comes back from its bytes as it was, and not from a part of them" (seed: u64) {
+    verify.property(seed: seed, trials: 2000) { mut t =>
+        let m = random_message(mut t)
+        let bytes = m.to_bytes()
+        let cut = t.pick(bytes.len())
+        let longer = bytes.clone()
+        longer.push_byte(0)
+        back(bytes) == .Some(m) && back(bytes.view_of()[..cut]).is_none() && back(longer).is_none()
+    }
+}
+
+test "bytes that were changed give a message with the same bytes, or none" (seed: u64) {
+    verify.property(seed: seed, trials: 5000) { mut t =>
+        let bytes = random_message(mut t).to_bytes().into_vec()
+        for _ in 0..1 + t.pick(3) {
+            let at = t.pick(bytes.len())
+            bytes[at] = t.pick(256).to_u8()
+        }
+        if back(bytes) is .Some(m) { m.to_bytes().view_of() == bytes[..] } else { true }
+    }
+}

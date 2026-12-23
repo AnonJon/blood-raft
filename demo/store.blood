@@ -1,0 +1,221 @@
+/// What the servers agree on: keys with their values, and what clients can do with them.
+namespace raft.demo
+
+@derive(Eq, Hash, Show)
+pub enum Command {
+    Get { key: str },
+    Set { key: str, value: str },
+    Delete { key: str },
+    /// Adds to a whole number. A key that isn't there counts as 0.
+    Add { key: str, by: i64 },
+}
+
+@derive(Eq, Hash, Show)
+pub enum Answer {
+    /// What the key holds, or holds now after an `Add`.
+    Value { text: str },
+    /// There's no such key.
+    Nothing,
+    Done,
+    /// An `Add` to something that isn't a whole number, or that got too large.
+    CantAdd,
+    /// This server doesn't lead. If it knows who does, it says so.
+    Ask { server: Option<u64> },
+    /// It may have been done or not. Ask again with the same id to find out: it won't be done twice.
+    Unsure,
+}
+
+/// A command with the id that its client picked for it. This is what the entries hold.
+@derive(Eq, Hash, Show)
+pub struct Request { pub id: u64, pub command: Command }
+
+/// How many of the latest changes a store can recognize for certain when they're asked for again. A
+/// client that gives up long before that many others got through never changes something twice.
+priv const REMEMBERED: u64 = 50000
+
+/// Every server makes the same one, since they all apply the same requests in the same order.
+@derive(Eq)
+pub struct Store {
+    priv values: Map<str, str> = Map.new<str, str>(),
+    /// What was answered to the latest changes, by the request's id. Once `recent` is full, it takes the
+    /// place of `older`.
+    priv recent: Map<u64, Answer> = Map.new<u64, Answer>(),
+    priv older: Map<u64, Answer> = Map.new<u64, Answer>(),
+    priv remembered: u64 = REMEMBERED,
+}
+
+pub fn Store.len(s: Store) -> u64 { s.values.len() }
+
+pub fn Store.apply(mut s: Store, r: Request) -> Answer {
+    if r.command is .Get(key) { return s.look(key) }
+    // The client asked again because no answer reached it, but this was done before.
+    if s.recent.lookup(r.id) is .Some(answer) { return answer }
+    if s.older.lookup(r.id) is .Some(answer) { return answer }
+    let answer = s.change(r.command)
+    if s.recent.len() >= s.remembered { s.older = std.mem.replace(mut s.recent, Map.new<u64, Answer>()) }
+    s.recent.insert(r.id, answer.clone())
+    answer
+}
+
+priv fn Store.look(s: Store, key: str) -> Answer {
+    match s.values.lookup(key) { .Some(text) => .Value(text), .None => .Nothing }
+}
+
+fn Store.change(mut s: Store, c: Command) -> Answer {
+    match c {
+        .Get(key) => s.look(key),
+        .Set { key, value } => {
+            s.values.insert(key.clone(), value.clone())
+            .Done
+        },
+        .Delete(key) => if s.values.remove(key).is_some() { .Done } else { .Nothing },
+        .Add { key, by } => {
+            let sum: Option<i64> = try { std.i64.checked_add(std.num.parse_i64(s.values.lookup(key) ?? "0") ?? fail std.Overflow {}, by)? }
+            let .Some(n) = sum else { return .CantAdd }
+            s.values.insert(key.clone(), "$n")
+            .Value("$n")
+        },
+    }
+}
+
+// Everything below turns these into bytes and back. Numbers are little-endian, and a text starts with
+// its length.
+
+pub fn Request.to_bytes(r: Request) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(r.id)
+    match r.command {
+        .Get(key) => {
+            out.push_byte(0)
+            push_text(mut out, key)
+        },
+        .Set { key, value } => {
+            out.push_byte(1)
+            push_text(mut out, key)
+            push_text(mut out, value)
+        },
+        .Delete(key) => {
+            out.push_byte(2)
+            push_text(mut out, key)
+        },
+        .Add { key, by } => {
+            out.push_byte(3)
+            push_text(mut out, key)
+            push_text(mut out, "$by")
+        },
+    }
+    out
+}
+
+pub fn Request.from_bytes(bytes: [u8]) -> Request fails { std.Malformed } {
+    let r = std.bytes.Reader.new(bytes)
+    let id = number(mut r)?
+    let command: Command = match r.u8() {
+        .Some(0) => .Get(text(mut r)?),
+        .Some(1) => .Set { key: text(mut r)?, value: text(mut r)? },
+        .Some(2) => .Delete(text(mut r)?),
+        .Some(3) => .Add { key: text(mut r)?, by: std.num.parse_i64(text(mut r)?) ?? fail std.Malformed { at: r.pos() } },
+        _ => fail std.Malformed { at: r.pos() },
+    }
+    ended(r)?
+    Request { id, command }
+}
+
+pub fn Answer.to_bytes(a: Answer) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_answer(mut out, a)
+    out
+}
+
+pub fn Answer.from_bytes(bytes: [u8]) -> Answer fails { std.Malformed } {
+    let r = std.bytes.Reader.new(bytes)
+    let a = answer(mut r)?
+    ended(r)?
+    a
+}
+
+pub fn Store.to_bytes(s: Store) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(s.values.len())
+    s.values.for_each { key, value =>
+        push_text(mut out, key)
+        push_text(mut out, value)
+    }
+    push_answers(mut out, s.older)
+    push_answers(mut out, s.recent)
+    out
+}
+
+priv fn push_answers(mut out: std.bytes.Bytes, answers: Map<u64, Answer>) {
+    out.push_u64_le(answers.len())
+    answers.for_each { id, a =>
+        out.push_u64_le(id)
+        push_answer(mut out, a)
+    }
+}
+
+pub fn Store.from_bytes(bytes: [u8]) -> Store fails { std.Malformed } {
+    let r = std.bytes.Reader.new(bytes)
+    let s = Store {}
+    for _ in 0..number(mut r)? {
+        let key = text(mut r)?
+        s.values.insert(key, text(mut r)?)
+    }
+    for _ in 0..number(mut r)? {
+        let id = number(mut r)?
+        s.older.insert(id, answer(mut r)?)
+    }
+    for _ in 0..number(mut r)? {
+        let id = number(mut r)?
+        s.recent.insert(id, answer(mut r)?)
+    }
+    ended(r)?
+    s
+}
+
+priv fn push_answer(mut out: std.bytes.Bytes, a: Answer) {
+    match a {
+        .Value(text) => {
+            out.push_byte(0)
+            push_text(mut out, text)
+        },
+        .Nothing => out.push_byte(1),
+        .Done => out.push_byte(2),
+        .CantAdd => out.push_byte(3),
+        // The ids of servers start at 1.
+        .Ask(server) => {
+            out.push_byte(4)
+            out.push_u64_le(server ?? 0)
+        },
+        .Unsure => out.push_byte(5),
+    }
+}
+
+priv fn answer(mut r: std.bytes.Reader) -> Answer fails { std.Malformed } {
+    match r.u8() {
+        .Some(0) => .Value(text(mut r)?),
+        .Some(1) => .Nothing,
+        .Some(2) => .Done,
+        .Some(3) => .CantAdd,
+        .Some(4) => {
+            let server = number(mut r)?
+            .Ask(if server == 0 { .None } else { .Some(server) })
+        },
+        .Some(5) => .Unsure,
+        _ => fail std.Malformed { at: r.pos() },
+    }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+fn number(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } { r.u64_le() ?? fail std.Malformed { at: r.pos() } }
+
+priv fn text(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let len = number(mut r)?
+    match r.take(len) { .Some(b) => std.text.from_utf8_slice(b)?, .None => fail std.Malformed { at: r.pos() } }
+}
+
+fn ended(r: std.bytes.Reader) fails { std.Malformed } { if r.remaining() > 0 { fail std.Malformed { at: r.pos() } } }

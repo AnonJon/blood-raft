@@ -1,0 +1,69 @@
+/// Checks what clients were told against what a single, correct store could have told them.
+namespace raft.demo
+
+/// One request, and when it was made and answered. Every moment of a test has its own number.
+struct Op {
+    command: Command,
+    from: u64,
+    /// `None` if the client gave up. It may have been done at any time since `from`, or never.
+    done: Option<(u64, Answer)> = .None,
+}
+
+/// Whether there's an order in which one store could have done all of these, each at a moment between
+/// its request and its answer. All have to be about the same key, and there can be 64 at most.
+fn makes_sense(ops: Vec<Op>) -> bool {
+    let all: u64 = 0
+    for i in 0..ops.len() { if ops[i].done.is_some() { all |= 1 << i } }
+    let seen: Set<(u64, str)> = Set.new<(u64, str)>()
+    // What has been done, and what the store holds then. No store holds a text with a line break here.
+    let open: Vec<(u64, str)> = [(0, "\n")]
+    while !open.is_empty() {
+        let (done, held) = open.pop() ?? break
+        if done & all == all { return true }
+        // Whatever comes next can't start after another one was over.
+        let first: u64 = std.u64.MAX
+        for i in 0..ops.len() { if done >> i & 1 == 0 && ops[i].done is .Some((at, _)) { first = std.num.min(first, at) } }
+        for i in 0..ops.len() {
+            if done >> i & 1 == 1 || ops[i].from > first { continue }
+            let s = Store {}
+            if held != "\n" { s.values.insert("", held.clone()) }
+            let got = s.change(with_empty_key(ops[i].command))
+            if ops[i].done is .Some((_, told)) && told != got { continue }
+            let next = (done | 1 << i, s.values.lookup("") ?? "\n")
+            if seen.insert(next.clone()) { open.push(next) }
+        }
+    }
+    false
+}
+
+fn with_empty_key(c: Command) -> Command {
+    match c {
+        .Get(_) => .Get(""),
+        .Set { value, .. } => .Set { key: "", value: value.clone() },
+        .Delete(_) => .Delete(""),
+        .Add { by, .. } => .Add { key: "", by },
+    }
+}
+
+fn op(command: Command, from: u64, to: u64, a: Answer) -> Op { Op { command: command.clone(), from, done: .Some((to, a.clone())) } }
+
+test "the check finds answers that can't be right" {
+    let set_a: Command = .Set { key: "k", value: "a" }
+    let set_b: Command = .Set { key: "k", value: "b" }
+    let get: Command = .Get("k")
+    assert makes_sense([op(set_a, 1, 2, .Done), op(get, 3, 4, .Value("a"))])
+    // A read that missed a change that was over before it.
+    assert !makes_sense([op(set_a, 1, 2, .Done), op(get, 3, 4, .Nothing)])
+    // During the change, both are right, but not the old value after the new one was seen.
+    assert makes_sense([op(set_a, 1, 9, .Done), op(get, 2, 3, .Nothing), op(get, 4, 5, .Value("a"))])
+    assert !makes_sense([op(set_a, 1, 9, .Done), op(get, 2, 3, .Value("a")), op(get, 4, 5, .Nothing)])
+    // A change without an answer may show up late or never, but only once.
+    let lost = Op { command: move set_b, from: 3 }
+    assert makes_sense([op(set_a, 1, 2, .Done), Op { ..lost.clone() }, op(get, 4, 5, .Value("a")), op(get, 6, 7, .Value("b"))])
+    assert makes_sense([op(set_a, 1, 2, .Done), Op { ..lost.clone() }, op(get, 4, 5, .Value("a"))])
+    assert !makes_sense([op(set_a, 1, 2, .Done), lost, op(get, 4, 5, .Value("b")), op(get, 6, 7, .Value("a"))])
+    // The same number twice means that an addition was lost.
+    let one: Command = .Add { key: "k", by: 1 }
+    assert makes_sense([op(one, 1, 4, .Value("2")), op(one, 2, 3, .Value("1"))])
+    assert !makes_sense([op(one, 1, 4, .Value("1")), op(one, 2, 3, .Value("1"))])
+}

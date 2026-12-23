@@ -1,0 +1,95 @@
+namespace raft.demo
+
+fn ask_store(mut s: Store, id: u64, command: Command) -> Answer { s.apply(Request { id, command: command.clone() }) }
+
+test "the store does what it's asked" {
+    let s = Store {}
+    assert ask_store(mut s, 1, .Get("a")) == .Nothing
+    assert ask_store(mut s, 2, .Set { key: "a", value: "x" }) == .Done
+    assert ask_store(mut s, 3, .Get("a")) == .Value("x")
+    assert ask_store(mut s, 4, .Add { key: "a", by: 1 }) == .CantAdd
+    assert ask_store(mut s, 5, .Delete("a")) == .Done
+    assert ask_store(mut s, 6, .Delete("a")) == .Nothing
+    assert ask_store(mut s, 7, .Add { key: "a", by: -3 }) == .Value("-3")
+    assert ask_store(mut s, 8, .Add { key: "a", by: 10 }) == .Value("7")
+    assert s.len() == 1
+}
+
+test "a sum that's too large leaves the number as it was" {
+    let s = Store {}
+    let _ = ask_store(mut s, 1, .Set { key: "a", value: "9223372036854775807" })
+    assert ask_store(mut s, 2, .Add { key: "a", by: 1 }) == .CantAdd
+    assert ask_store(mut s, 3, .Get("a")) == .Value("9223372036854775807")
+}
+
+test "a change that's asked for again isn't made again, and gets the same answer" {
+    let s = Store {}
+    assert ask_store(mut s, 1, .Add { key: "n", by: 1 }) == .Value("1")
+    assert ask_store(mut s, 2, .Add { key: "n", by: 1 }) == .Value("2")
+    assert ask_store(mut s, 1, .Add { key: "n", by: 1 }) == .Value("1")
+    assert ask_store(mut s, 3, .Delete("n")) == .Done
+    assert ask_store(mut s, 3, .Delete("n")) == .Done
+    // Also after a restart from a snapshot.
+    let back = Store.from_bytes(s.to_bytes())?
+    assert back == s
+    assert ask_store(mut back, 2, .Add { key: "n", by: 1 }) == .Value("2")
+    assert ask_store(mut back, 4, .Get("n")) == .Nothing
+}
+
+test "a store remembers at least as many changes as it should, and at most twice as many" {
+    let s = Store { remembered: 10 }
+    for id in 1..100 {
+        let _ = ask_store(mut s, id, .Add { key: "n", by: 1 })
+        for old in std.num.max(id, 10) - 9..id + 1 { assert ask_store(mut s, old, .Add { key: "n", by: 1 }) == .Value("$old") }
+        assert s.recent.len() + s.older.len() <= 20
+    }
+}
+
+fn random_text(mut t: std.Tape) -> str {
+    let texts: [str; 5] = ["", "a", "7", "-12", "é and more"]
+    texts[t.pick(5)].clone()
+}
+
+fn random_command(mut t: std.Tape) -> Command {
+    let key = random_text(mut t)
+    match t.pick(4) {
+        0 => .Get(key),
+        1 => .Set { key, value: random_text(mut t) },
+        2 => .Delete(key),
+        _ => .Add { key, by: t.pick(9).to_i64() - 4 },
+    }
+}
+
+fn random_answer(mut t: std.Tape) -> Answer {
+    match t.pick(7) {
+        0 => .Value(random_text(mut t)),
+        1 => .Nothing,
+        2 => .Done,
+        3 => .CantAdd,
+        4 => .Ask(.None),
+        5 => .Ask(.Some(1 + t.pick(9))),
+        _ => .Unsure,
+    }
+}
+
+fn again_request(b: [u8]) -> Option<Request> { try { Request.from_bytes(b)? } }
+fn again_answer(b: [u8]) -> Option<Answer> { try { Answer.from_bytes(b)? } }
+fn again_store(b: [u8]) -> Option<Store> { try { Store.from_bytes(b)? } }
+
+fn same_store(s: Option<Store>, bytes: [u8]) -> bool { if s is .Some(back) { back.to_bytes().view_of() == bytes } else { false } }
+
+test "requests, answers and stores come back from their bytes, and not from a part of them" (seed: u64) {
+    verify.property(seed: seed, trials: 500) { mut t =>
+        let r = Request { id: t.draw<u64>(), command: random_command(mut t) }
+        let a = random_answer(mut t)
+        let s = Store { remembered: 5 }
+        for id in 0..t.pick(20) { let _ = ask_store(mut s, id, random_command(mut t)) }
+        let (rb, ab, sb) = (r.to_bytes(), a.to_bytes(), s.to_bytes())
+        let whole = again_request(rb) == .Some(r) && again_answer(ab) == .Some(a) && same_store(again_store(sb), sb)
+        let part = again_request(rb.view_of()[..t.pick(rb.len())]).is_some() || again_answer(ab.view_of()[..t.pick(ab.len())]).is_some() || again_store(sb.view_of()[..t.pick(sb.len())]).is_some()
+        rb.push_byte(0)
+        ab.push_byte(0)
+        sb.push_byte(0)
+        whole && !part && again_request(rb).is_none() && again_answer(ab).is_none() && again_store(sb).is_none()
+    }
+}

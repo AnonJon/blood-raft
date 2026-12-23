@@ -1,2 +1,3 @@
-/// `core` is `raft`, `disk` is `raft.disk`.
-Workspace { members: ["core", "disk"] }
+/// `core` is `raft`, `disk` is `raft.disk`. `demo` is a small database made with both; it isn't part of
+/// what others install.
+Workspace { members: ["core", "disk", "demo"] }

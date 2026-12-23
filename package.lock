@@ -10,5 +10,25 @@ Lock {
       path: "pkg/verify"
       test_only: true
     }
+    LockedDep {
+      name: "yamux"
+      url: "https://github.com/AnonJon/blood-yamux.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "6dbdc54cf1f601022b39331d8170d06d2dd54590"
+      hash: "blake3:40137f696246cf18633f978968d8fefb58860383cfde5270ef68710469b2f4e9"
+      path: "core"
+    }
+    LockedDep {
+      name: "yamux.tcp"
+      url: "https://github.com/AnonJon/blood-yamux.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "6dbdc54cf1f601022b39331d8170d06d2dd54590"
+      hash: "blake3:5159a60e3c4d242c609a9fa0991cfefd6b89833ce2707df0a4cf08e4836d4f70"
+      path: "tcp"
+      deps: ["yamux"]
+      caps: [.Clock, .Net]
+    }
   ]
 }

@@ -1,0 +1,165 @@
+namespace raft.demo
+
+priv const USAGE: str = "usage: raft-demo serve ID [--dir FOLDER]    run server 1, 2 or 3
+       raft-demo status                     what each server is doing
+       raft-demo set KEY VALUE
+       raft-demo get KEY
+       raft-demo delete KEY
+       raft-demo add KEY NUMBER             add to a number
+       raft-demo count                      add 1 to `count` again and again, and show how long it takes
+
+--servers ADDRESS,ADDRESS,...  goes with any of them, and has to be the same for all. It's
+                               127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103 if you leave it out."
+
+/// Why the program stops.
+@derive(Eq, Show)
+struct Stop { why: str }
+
+/// How long a client keeps trying.
+priv const PATIENCE: std.time.Duration = std.time.Duration { ns: 10000000000 }
+
+struct Args { words: Vec<str> = [], servers: Vec<std.sys.SocketAddr>, dir: Option<str> = .None }
+
+fn parse(given: Vec<str>) -> Args fails { Stop } {
+    let ports: [u16; 3] = [7101, 7102, 7103]
+    let a = Args { servers: [std.sys.SocketAddr.localhost(p) for p in ports] }
+    let i: u64 = 0
+    while i < given.len() {
+        let option = given[i] == "--servers" || given[i] == "--dir"
+        if !option {
+            a.words.push(given[i].clone())
+            i += 1
+            continue
+        }
+        if i + 1 == given.len() { fail Stop { why: "${given[i]} needs something after it" } }
+        if given[i] == "--dir" { a.dir = .Some(given[i + 1].clone()) } else {
+            a.servers = []
+            for text in given[i + 1].split(",") {
+                a.servers.push(std.sys.SocketAddr.parse(text) ?? fail Stop { why: "$text isn't an address like 127.0.0.1:7101" })
+            }
+        }
+        i += 2
+    }
+    a
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, Io } {
+    try {
+        let a = parse(std.os.args())?
+        run(a)?
+        0
+    } catch { Stop { why } => {
+        std.sys.Stdio.eprintln(why)
+        1
+    } }
+}
+
+fn run(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Io } fails { Stop } {
+    let words = a.words.len()
+    let verb = if words > 0 { a.words[0].clone() } else { "" }
+    if verb == "serve" && words == 2 { return serve(std.num.parse_u64(a.words[1]) ?? 0, a)? }
+    if verb == "status" && words == 1 { return show_status(a.servers)? }
+    let client = Client { servers: a.servers.clone() }
+    if verb == "count" && words == 1 { return count(mut client)? }
+    let command: Command = if verb == "get" && words == 2 {
+        .Get(a.words[1].clone())
+    } else if verb == "set" && words == 3 {
+        .Set { key: a.words[1].clone(), value: a.words[2].clone() }
+    } else if verb == "delete" && words == 2 {
+        .Delete(a.words[1].clone())
+    } else if verb == "add" && words == 3 {
+        .Add { key: a.words[1].clone(), by: std.num.parse_i64(a.words[2]) ?? fail Stop { why: "${a.words[2]} isn't a whole number" } }
+    } else {
+        fail Stop { why: USAGE }
+    }
+    // The servers would refuse it, and it would only look as if none of them answered.
+    let size = Request { id: 0, command: command.clone() }.to_bytes().len()
+    if size > MAX_COMMAND { fail Stop { why: "that's too large" } }
+    match ask(mut client, command)? {
+        .Value(text) => say(text)?,
+        .Done => say("ok")?,
+        .Nothing => fail Stop { why: "there's no ${a.words[1]}" },
+        .CantAdd => fail Stop { why: "${a.words[1]} isn't a whole number, or it got too large" },
+        .Ask(_) | .Unsure => fail Stop { why: "no answer" },
+    }
+}
+
+fn ask(mut c: Client, command: Command) -> Answer needs { std.sys.Random, Io } fails { Stop } {
+    c.ask(command, PATIENCE) ?? fail Stop { why: "no answer: it takes more than half of the servers. A change may still get made later" }
+}
+
+/// Prints a line at once, even if the output goes to a file.
+fn say(line: str) needs { std.sys.Stdio } fails { Stop } { std.sys.Stdio.write_out("$line\n") ?? fail Stop { why: "can't print" } }
+
+fn serve(id: u64, a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Io } fails { Stop } {
+    let dir = a.dir.clone() ?? "raft-demo-$id"
+    let s = try { Server.open(Options { id, servers: a.servers.clone(), dir: dir.clone(), seed: random() ?? 0 })? } catch { e => fail Stop { why: "server $id can't start: ${explain(e, dir)}" } }
+    defer Server.close(move s)
+    let status = s.status()
+    say("server $id: up at ${a.servers[id - 1].text()}, keeps its data in $dir")?
+    let warned = false
+    while true {
+        try { s.turn(std.time.seconds(1))? } catch { e => fail Stop { why: "server $id stops: ${explain(e, dir)}" } }
+        let now = s.status()
+        if now.leader != status.leader || (now.leader.is_some() && now.term != status.term) { say("server $id: ${doing(now)}")? }
+        status = now
+        if s.met_stranger() && !warned {
+            warned = true
+            say("server $id: another server has a different list of servers, so it's ignored")?
+        }
+    }
+}
+
+fn explain(e: Error, dir: str) -> str {
+    match e {
+        .Disk(.InUse) => "another server is using $dir",
+        .Disk(.Other(id)) => "$dir belongs to server $id",
+        .Disk(.Damaged(at)) => "$dir/raft.log is damaged at byte $at",
+        .Disk(.Unsure) => "an earlier save failed",
+        .Disk(.Io(kind)) => "$dir: ${kind_text(kind)}",
+        .Io(kind) => "its address: ${kind_text(kind)}",
+        .Config(.NotAVoter) => "it isn't in the list of servers",
+        .Config(.Repeated(_)) | .Config(.Ticks) => "its settings are wrong",
+        .Config(.Entries) | .Snapshot => "what's in $dir doesn't fit together",
+    }
+}
+
+fn kind_text(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "not found",
+        .Denied => "not allowed",
+        .Exists => "it's there already",
+        .Other(code) if code == std.os.EADDRINUSE => "something else is using it",
+        .Other(code) if code == std.os.ENOSPC => "the disk is full",
+        .Other(code) => "system error $code",
+        _ => "system error",
+    }
+}
+
+fn doing(s: Status) -> str {
+    match s.leader {
+        .Some(id) if id == s.id => "leads, in term ${s.term}",
+        .Some(id) => "follows server $id, in term ${s.term}",
+        .None => "looks for a leader",
+    }
+}
+
+fn show_status(servers: Vec<std.sys.SocketAddr>) needs { std.sys.Stdio, Io } fails { Stop } {
+    for i in 0..servers.len() {
+        let text = match status_of(servers[i]) {
+            .Some(s) => "${doing(s)}, entries: ${s.applied}, keys: ${s.keys}",
+            .None => "can't be reached",
+        }
+        say("server ${i + 1} at ${servers[i].text()}: $text")?
+    }
+}
+
+fn count(mut c: Client) needs { std.sys.Stdio, std.sys.Random, Io } fails { Stop } {
+    while true {
+        let from = std.sys.Clock.now()
+        let .Value(n) = ask(mut c, .Add { key: "count", by: 1 })? else { fail Stop { why: "count isn't a whole number" } }
+        let ms = (std.sys.Clock.now() - from) / MS
+        say("$n  $ms ms${if ms >= 300 { "  <- had to wait" } else { "" }}")?
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}

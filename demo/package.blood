@@ -1,0 +1,12 @@
+/// `raft.demo`: a small database that keeps running when one of its three servers dies.
+Package {
+    name: "raft.demo"
+    entry: "raft.demo.main"
+    deps: [
+        Dep { name: "raft", caps: [] }
+        Dep { name: "raft.disk", caps: [.Fs] }
+        Dep { name: "yamux", source: .Git { url: "https://github.com/AnonJon/blood-yamux.git", tag: "v0.1.0", path: "core" } }
+        Dep { name: "yamux.tcp", source: .Git { url: "https://github.com/AnonJon/blood-yamux.git", tag: "v0.1.0", path: "tcp" }, caps: [.Clock, .Net] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

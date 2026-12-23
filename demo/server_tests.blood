@@ -1,0 +1,427 @@
+/// One thing at a time, on one server or a few.
+namespace raft.demo
+
+fn alone(size: u64) -> Options { options(size, 0, 1) }
+
+/// Lets time pass for a few servers, and hands every one its turns.
+fn let_pass(mut servers: Vec<Server>, ms: u64) needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error } {
+    for _ in 0..ms / 5 {
+        for s in mut servers { s.turn(std.time.millis(0))? }
+        std.sim.Env.advance(std.time.millis(5))
+    }
+}
+
+fn close_all(move servers: Vec<Server>) needs { Io, std.sys.Fs } { servers.drain_with { move s => Server.close(move s) } }
+
+/// What comes back for `bytes` on a stream of its own, or `None` if the server refuses them.
+fn call(mut servers: Vec<Server>, bytes: [u8]) -> Option<Vec<u8>> needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error, std.sys.IoError } {
+    let c = Call.start(PORT, bytes)?
+    defer Call.close(move c)
+    for _ in 0..400 {
+        let_pass(mut servers, 5)?
+        let r = try { c.look()? }
+        if r is .Err(_) { return .None }
+        if r == .Ok(true) { return .Some(std.slice.to_vec<u8>(c.back.view_of())) }
+    }
+    .None
+}
+
+fn request(command: Command) -> std.bytes.Bytes { request_as(1, command) }
+
+fn request_as(id: u64, command: Command) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(REQUEST)
+    bytes.push_bytes(Request { id, command: command.clone() }.to_bytes())
+    bytes
+}
+
+fn asked(mut servers: Vec<Server>, command: Command) -> Option<Answer> needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error, std.sys.IoError } {
+    asked_as(mut servers, 1, command)?
+}
+
+fn asked_as(mut servers: Vec<Server>, id: u64, command: Command) -> Option<Answer> needs { Io, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { Error, std.sys.IoError } {
+    match call(mut servers, request_as(id, command))? { .Some(back) => again_answer(back), .None => .None }
+}
+
+priv const HEALTHY: std.sim.SimFsFaults = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+
+test "a server that gets garbage goes on, and answers others" (seed: u64) {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        let t = std.tape.fresh(seed)
+        for n in 0..300 {
+            let good = [request(.Set { key: "k", value: "v" }).into_vec(), hello(alone(1)), [STATUS]]
+            let bytes = good[t.pick(3)].clone()
+            // Something right that got changed, cut short or made longer, on a stream or straight on the socket.
+            for _ in 0..t.pick(4) { let at = t.pick(bytes.len()); bytes[at] = t.pick(256).to_u8() }
+            if t.pick(3) == 0 { bytes = std.slice.to_vec<u8>(bytes.view_of()[..t.pick(bytes.len())]) }
+            for _ in 0..t.pick(3) * t.pick(20) { bytes.push(t.pick(256).to_u8()) }
+            if t.pick(3) == 0 {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, bytes)?
+                let_pass(mut servers, 10)?
+            } else { let _ = call(mut servers, bytes)? }
+            if n % 50 == 0 { assert asked(mut servers, .Add { key: "n$n", by: 1 })?.is_some() }
+        }
+        assert call(mut servers, [STATUS])?.is_some()
+        // Nothing of all this is left behind.
+        let_pass(mut servers, 100)?
+        assert servers[0].links.is_empty_linear() && servers[0].waiters.is_empty()
+    } }
+}
+
+/// The start of what another server would send, with one message.
+fn hello(o: Options) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(MESSAGES)
+    bytes.push_u64_le(group_of(o.servers))
+    let m = raft.Message { from: 2, to: 1, term: 1, body: .Vote(true) }.to_bytes()
+    bytes.push_u64_le(m.len())
+    bytes.push_bytes(m)
+    bytes.into_vec()
+}
+
+test "the largest request gets through, and a larger one is refused" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        let around = request(.Set { key: "k", value: "" }).len() - 1
+        let fits = std.text.repeat("x", MAX_COMMAND - around)
+        assert asked(mut servers, .Set { key: "k", value: fits.clone() })? == .Some(.Done)
+        assert asked(mut servers, .Get("k"))? == .Some(.Value(fits.clone()))
+        assert asked(mut servers, .Set { key: "k", value: "${fits}x" })?.is_none()
+    } }
+}
+
+test "a connection that breaks the rules is closed at once" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        // Not yamux at all, a message that's too long, and one that can't be read.
+        let raw: Vec<Vec<u8>> = [[9 for _ in 0..12]]
+        for len in [MAX_LEN + 1, 3] {
+            let s = yamux.Session.client()
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_byte(MESSAGES)
+            bytes.push_u64_le(group_of(alone(1).servers))
+            bytes.push_u64_le(len)
+            bytes.push_str("...")
+            let _ = s.write(s.open()?, bytes)?
+            raw.push(std.slice.to_vec<u8>(s.outgoing()))
+        }
+        for bytes in raw {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, bytes)?
+            let_pass(mut servers, 20)?
+            assert servers[0].links.is_empty_linear()
+        }
+    } }
+}
+
+test "a connection that fails is closed at once" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let_pass(mut servers, 20)?
+        assert servers[0].links.len_linear() == 1
+        std.sys.Net.send(fd, [0])?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { reset_one_in: 1 })
+        let_pass(mut servers, 20)?
+        assert servers[0].links.is_empty_linear()
+    } }
+}
+
+test "a request that can't be read is refused at once" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        let bad: Vec<Vec<u8>> = [[REQUEST, 1, 2], [STATUS, 1], [77]]
+        for bytes in bad {
+            let from = std.sys.Clock.now()
+            assert call(mut servers, bytes)?.is_none()
+            assert std.sys.Clock.now() - from < 100 * MS
+        }
+    } }
+}
+
+test "nothing stays behind on a connection once a request is answered" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        let c = Call.start(PORT, request(.Set { key: "k", value: "v" }))?
+        defer Call.close(move c)
+        while !c.look()? { let_pass(mut servers, 5)? }
+        assert again_answer(c.back) == .Some(.Done)
+        assert servers[0].links[0].inboxes.is_empty() && servers[0].links[0].outboxes.is_empty()
+        assert servers[0].links[0].session.open_streams() == 0 && servers[0].waiters.is_empty()
+    } }
+}
+
+test "a server takes only so many connections, and works again once there are fewer" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        let many = Vec.new_linear<std.os.Fd>()
+        defer many.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        for _ in 0..MAX_LINKS + 5 {
+            many.push(std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .None)?)
+            let_pass(mut servers, 5)?
+        }
+        assert servers[0].links.len_linear() == MAX_LINKS
+        assert call(mut servers, [STATUS])?.is_none()
+        for _ in 0..10 { std.sys.Net.close_quiet(many.pop_linear()?) }
+        let_pass(mut servers, 20)?
+        assert call(mut servers, [STATUS])?.is_some()
+    } }
+}
+
+test "snapshots keep the file small" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        for n in 0..300 { assert asked_as(mut servers, n, .Set { key: "k", value: "$n" })? == .Some(.Done) }
+        // Each change takes over 50 bytes, and the store remembers the answer to each.
+        assert std.sys.Fs.stat("s/raft.log")?.len < 8000
+        close_all(std.mem.replace(mut servers, Vec.new_linear<Server>()))
+        servers.push(Server.open(alone(1))?)
+        let_pass(mut servers, 1500)?
+        assert asked(mut servers, .Get("k"))? == .Some(.Value("299"))
+    } }
+}
+
+test "a server that was held up doesn't make up for the ticks it missed" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(options(3, 0, 1))?)
+        let_pass(mut servers, 0)?
+        std.sim.Env.advance(std.time.seconds(10))
+        // Enough turns to stand for election, if each of them was a tick.
+        for _ in 0..50 { servers[0].turn(std.time.millis(0))? }
+        assert servers[0].status().term == 0
+    } }
+}
+
+test "a turn ends when the next tick is due" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(options(3, 0, 1))?)
+        let_pass(mut servers, 0)?
+        for _ in 0..5 {
+            let from = std.sys.Clock.now()
+            servers[0].turn(std.time.seconds(100))?
+            assert std.sys.Clock.now() - from <= 50 * MS
+        }
+    } }
+}
+
+test "a server that isn't there is dialed only now and then" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(options(2, 0, 1))?)
+        let_pass(mut servers, 2000)?
+        assert servers[0].next_key > 5 && servers[0].next_key < 20
+    } }
+}
+
+test "whoever waits for an entry that got lost is told so" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(options(2, 0, 1))?)
+        let_pass(mut servers, 0)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let_pass(mut servers, 10)?
+        let link = servers[0].links[0].key
+        let place = raft.Place { index: 5, term: 1 }
+        for s in 1..5u32 { servers[0].waiters.push_back(Waiter { place: raft.Place { index: 3 + s.to_u64(), term: 1 }, link, stream: s }) }
+        // Another leader's entry took the place of the second one.
+        servers[0].settle(raft.Place { term: 2, ..place }, .Done)
+        assert told(servers[0]) == [.Unsure, .Unsure]
+        servers[0].settle(raft.Place { index: 6, term: 1 }, .Done)
+        assert told(servers[0]) == [.Unsure, .Unsure, .Done]
+        // This one doesn't lead, so the last can't wait for its answer here.
+        servers[0].act()?
+        assert told(servers[0]) == [.Unsure, .Unsure, .Done, .Unsure]
+    } }
+}
+
+/// The answers that wait to be sent on a server's first link.
+fn told(s: Server) -> Vec<Answer> { [again_answer(o.bytes) ?? .Nothing for o in s.links[0].outboxes] }
+
+test "messages arrive whole and in order, however the connection cuts them up" (seed: u64) {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } { provide { std.sim.NetEnv } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 5, base_delay_ns: MS })
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        defer close_poller(mut poller)
+        let a = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 1, mut poller)?
+        defer Link.close(move a, mut poller)
+        std.sim.Env.advance(std.time.millis(5))
+        let fd = std.sys.Net.accept(listener)?
+        let b = Link.accepted(move fd, 2, mut poller)?
+        defer Link.close(move b, mut poller)
+        let (sent, came): (u64, u64) = (0, 0)
+        for _ in 0..200000 {
+            if came == 2000 { break }
+            // More at a time than fits in a window, now and then.
+            if sent < 2000 && a.waiting() < 400000 {
+                a.send(raft.Message { from: 2, to: 1, term: sent, body: .Snapshot { place: raft.Place {}, at: sent, data: [7 for _ in 0..sent % 700], last: false } })
+                sent += 1
+            }
+            let now = std.sys.Clock.now()
+            a.push(mut poller, now)
+            b.push(mut poller, now)
+            for x in b.pull(7) {
+                assert x is .Message(m) && m.term == came && m.body is .Snapshot { data, .. } && data.len() == came % 700
+                came += 1
+            }
+            assert a.pull(7).is_empty() && !a.dead && !b.dead
+            if sent == 2000 || a.waiting() > 0 { std.sim.Env.advance(std.time.millis(1)) }
+        }
+        assert came == 2000
+        // Without its stream, the link is no use.
+        b.refuse(1)
+        for _ in 0..200 {
+            if a.dead { break }
+            b.push(mut poller, std.sys.Clock.now())
+            std.sim.Env.advance(std.time.millis(1))
+            let _ = a.pull(7)
+        }
+        assert a.dead
+    } }
+}
+
+test "dialing ends after a while, and a full socket is waited for" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } { provide { std.sim.NetEnv } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let poller = std.sys.Poll.open()?
+        defer close_poller(mut poller)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 60000 * MS })
+        let slow = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 1, mut poller)?
+        defer Link.close(move slow, mut poller)
+        slow.push(mut poller, 900 * MS)
+        assert !slow.dead
+        slow.push(mut poller, 1100 * MS)
+        assert slow.dead
+        std.sim.Env.set_net_faults(std.sim.NetFaults {})
+        let full = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 7, 2, mut poller)?
+        defer Link.close(move full, mut poller)
+        full.push(mut poller, 0)
+        assert full.waiting() == 0 && !full.watching.contains(.Writable)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        full.send(raft.Message { from: 2, to: 1, term: 1, body: .Outdated })
+        full.push(mut poller, 0)
+        assert full.waiting() > 0 && full.watching.contains(.Writable)
+    } }
+}
+
+test "servers that were given different lists don't listen to each other" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        servers.push(Server.open(Options { dir: "a", ..options(2, 0, 1) })?)
+        servers.push(Server.open(Options { dir: "b", ..options(3, 1, 1) })?)
+        let_pass(mut servers, 5000)?
+        for s in servers { assert s.met_stranger() && s.status().leader.is_none() }
+    } }
+}
+
+test "a connection that goes silent is given up, and made again when the other server is back" {
+    let shelf = std.sync.Shared.new_mutex<Machines>(Machines { cut: [false for _ in 0..64], disks: [std.sim.sim_fs(HEALTHY), std.sim.sim_fs(HEALTHY)] })
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } { provide { std.sim.NetEnv, std.sim.SimDisk(), std.sys.SimFs } { provide { Wires(shelf) } {
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        // Only the first one's connection is known to the wires, as `using` says who dials.
+        servers.push(Server.open(Options { dir: "a", ..options(2, 0, 1) })?)
+        servers.push(Server.open(Options { dir: "b", ..options(2, 1, 1) })?)
+        let_pass(mut servers, 3000)?
+        assert servers[0].status().leader.is_some() && servers[0].status().leader == servers[1].status().leader
+        assert servers[0].links.len_linear() == 2
+        set_cut(shelf, true)
+        let_pass(mut servers, 3000)?
+        assert servers[0].links.len_linear() == 2
+        let_pass(mut servers, 2000)?
+        assert servers[0].links.is_empty_linear() && servers[1].links.is_empty_linear()
+        set_cut(shelf, false)
+        let_pass(mut servers, 5000)?
+        assert servers[0].links.len_linear() == 2
+        assert servers[0].status().leader.is_some() && servers[0].status().leader == servers[1].status().leader
+    } } }
+}
+
+fn set_cut(d: std.sync.Shared<std.sync.Mutex<Machines>>, on: bool) { std.sync.Shared.with_mutex<Machines, ()>(d, |mut m: Machines| { m.cut = [on for _ in 0..64] }) }
+
+test "what waits for a server that takes nothing doesn't grow forever" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } { provide { std.sim.NetEnv } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let poller = std.sys.Poll.open()?
+        let l = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 0, 1, mut poller)?
+        let data: Vec<u8> = [7 for _ in 0..1000000]
+        for _ in 0..50 {
+            l.send(raft.Message { from: 2, to: 1, term: 1, body: .Snapshot { place: raft.Place {}, at: 0, data: data.clone(), last: false } })
+            l.push(mut poller, 0)
+        }
+        assert l.waiting() > 5000000 && l.waiting() < 12000000
+        Link.close(move l, mut poller)
+        close_poller(mut poller)
+    } }
+}
+
+test "servers on real sockets and a real disk elect a leader" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("raft-demo")?
+        defer { let _ = try { std.r#test.TempDir.close(move dir)? } }
+        // Ports that were free a moment ago.
+        let ports: Vec<u16> = []
+        for _ in 0..3 {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move fd)
+            ports.push(std.sys.Net.local_port(fd)?)
+        }
+        let servers = Vec.new_linear<Server>()
+        defer close_all(move servers)
+        for id in 1..4 { servers.push(Server.open(Options { id, servers: [std.sys.SocketAddr.localhost(p) for p in ports], dir: "${dir.path()}/$id" })?) }
+        let until = std.sys.Clock.now() + 10000 * MS
+        let agreed = false
+        while !agreed && std.sys.Clock.now() < until {
+            let leaders: Vec<Option<u64>> = []
+            for s in mut servers {
+                s.turn(std.time.millis(1))?
+                leaders.push(s.status().leader)
+            }
+            agreed = leaders[0].is_some() && leaders[0] == leaders[1] && leaders[1] == leaders[2]
+        }
+        assert agreed
+    }
+}

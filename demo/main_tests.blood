@@ -1,0 +1,13 @@
+namespace raft.demo
+
+fn parsed(words: Vec<str>) -> Option<Args> { try { parse(words)? } }
+
+test "options can stand anywhere, and wrong ones are noticed" {
+    let a = parse(["serve", "--servers", "10.0.0.1:1,10.0.0.2:2", "2", "--dir", "x"])?
+    assert a.words == ["serve", "2"] && a.dir == .Some("x")
+    assert [s.text() for s in a.servers] == ["10.0.0.1:1", "10.0.0.2:2"]
+    let b = parse(["status"])?
+    assert b.words == ["status"] && b.dir.is_none()
+    assert [s.port() for s in b.servers] == [7101, 7102, 7103]
+    assert parsed(["get", "x", "--dir"]).is_none() && parsed(["--servers", "nowhere"]).is_none()
+}

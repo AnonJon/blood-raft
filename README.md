@@ -7,16 +7,57 @@ The group elects a leader. You propose entries to it, and it copies them to the 
 committed once more than half of the servers have it on disk. From then on it isn't lost, and every
 server gets the same entries in the same order.
 
-**This is unfinished, so don't trust it with data you need.** Nothing real has been built on it yet,
-and the servers in a group can't be changed while it runs.
+**This is unfinished, so don't trust it with data you need.** So far only the demo below has been built
+on it, and the servers in a group can't be changed while it runs.
 
-There are two packages:
+There are two packages, and the demo:
 
 - `raft` does the thinking. It's pure Blood with no capabilities: it does no I/O and has no clock.
 - `raft.disk` keeps what a server has to remember in a folder, so that it survives a crash or a power
   cut. You can also bring your own storage.
+- `raft.demo` is a small database made with both, in [`demo`](demo).
 
 You bring the network and the timer. Tested with Blood 0.0.19 on macOS (Apple silicon).
+
+## Try it
+
+This runs three servers on your computer, which talk to each other over
+[yamux](https://github.com/AnonJon/blood-yamux). Start each in its own terminal:
+
+```sh
+blood build raft.demo.main --release -o raft-demo
+./raft-demo serve 1
+./raft-demo serve 2
+./raft-demo serve 3
+```
+
+In a fourth one, use them:
+
+```sh
+./raft-demo set name Ada
+./raft-demo get name
+./raft-demo status
+./raft-demo count
+```
+
+`count` adds 1 to a number again and again. While it runs, stop any one server with Ctrl-C or `kill -9`.
+If that was the leader, there's a pause of about a second until the others have a new one, and then it
+goes on without skipping or repeating a number. Start the server again and it catches up. With two
+servers stopped, nothing gets an answer until one is back.
+
+To run it on three computers, give all of them, and the client, the same
+`--servers 10.0.0.1:7101,10.0.0.2:7101,10.0.0.3:7101`. It has no passwords or encryption, so only do
+that on a network where you trust everyone.
+
+- **Many changes share one save.** On an Apple silicon Mac, all three servers on the same disk, one
+  client gets 76 changes a second when it waits for each, and 1,900 when it asks for 60 at once.
+- **Reads go through the list of entries too,** so they're never out of date, but take as long as a
+  change.
+- **If a change gets no answer, the client asks again** with the same id, and the servers don't make it
+  twice. If it gives up after ten seconds, the change may still be made later.
+- **All data is held in memory,** and a value can be about 1 MB.
+
+[`demo/server.blood`](demo/server.blood) shows how to put the parts together.
 
 ## How it works
 
@@ -48,6 +89,8 @@ fn act(mut node: raft.Node, mut disk: raft.disk.Disk) needs { std.sys.Fs } fails
     if node.wants_snapshot() { node.snapshot(everything()) }
 }
 ```
+
+`Message.to_bytes` and `Message.from_bytes` turn messages into bytes for the network and back.
 
 Propose an entry with `propose`, which tells you who leads if this server doesn't:
 
@@ -100,10 +143,16 @@ away for too long gets another server's, and then has to throw away what it had.
 - **Power cuts at every step.** On Blood's simulated disk, which can lose or tear whatever wasn't
   flushed, the power goes or the program stops at every single change to the disk. Whole groups also
   run on such disks, with cuts in the middle of saves and disks that fail.
-- **Planted bugs.** 140 bugs were put in on purpose, one at a time. The tests catch each of them.
+- **The whole demo in a simulated world.** Real servers and clients run on a simulated network, clock and
+  disks, while servers crash, lose power, hang and get cut off in one direction or both. A checker then
+  looks for an order in which one correct store could have given all the answers.
+- **Real programs.** `demo/kill_test.py` starts three servers, kills or freezes them at random while
+  clients use them, and checks the answers in the same way.
+- **Planted bugs.** 196 bugs were put in on purpose, one at a time. The tests catch each of them.
 
 ```sh
 blood test --release
+blood build raft.demo.main --release -o raft-demo && python3 demo/kill_test.py ./raft-demo
 ```
 
 ## License
