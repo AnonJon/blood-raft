@@ -115,8 +115,12 @@ def main():
             for c in clients:
                 c.join()
             down = [s.i for s in servers if s.p.poll() is not None]
-            time.sleep(1)
-            states = [l.split(", ")[-2:] for l in ask("status")[1].split("\n")]
+            # The last one to come back may still be catching up.
+            for _ in range(20):
+                time.sleep(0.5)
+                states = [l.split(", ")[-2:] for l in ask("status")[1].split("\n")]
+                if all(s == states[0] for s in states):
+                    break
             for s in servers:
                 s.send(signal.SIGKILL)
                 s.p.wait()

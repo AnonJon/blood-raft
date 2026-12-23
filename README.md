@@ -17,15 +17,35 @@ There are two packages, and the demo:
   cut. You can also bring your own storage.
 - `raft.demo` is a small database made with both, in [`demo`](demo).
 
-You bring the network and the timer. Tested with Blood 0.0.19 on macOS (Apple silicon).
+You bring the network and the timer. Tested with Blood 0.0.19 and 0.0.20 on ARM: macOS (Apple silicon)
+and Linux.
+
+## Install
+
+```sh
+blood pkg add github:AnonJon/blood-raft@v0.1.0 --path core --name raft
+blood pkg add github:AnonJon/blood-raft@v0.1.0 --path disk --name raft.disk --caps Fs
+```
+
+Leave out the second one if you bring your own storage.
+
+All servers in a group should run the same version. Until 1.0, a new one may change the messages or the
+files, and then can't work with the old.
 
 ## Try it
 
 This runs three servers on your computer, which talk to each other over
-[yamux](https://github.com/AnonJon/blood-yamux). Start each in its own terminal:
+[yamux](https://github.com/AnonJon/blood-yamux). Build it in a copy of this repository:
 
 ```sh
+git clone https://github.com/AnonJon/blood-raft && cd blood-raft
 blood build raft.demo.main --release -o raft-demo
+```
+
+If Blood says that `package.lock` is for another version, run `blood pkg update` first. Then start each
+server in its own terminal:
+
+```sh
 ./raft-demo serve 1
 ./raft-demo serve 2
 ./raft-demo serve 3
@@ -89,6 +109,8 @@ fn act(mut node: raft.Node, mut disk: raft.disk.Disk) needs { std.sys.Fs } fails
     if node.wants_snapshot() { node.snapshot(everything()) }
 }
 ```
+
+`send`, `apply`, `start_over` and `everything` are yours to write.
 
 `Message.to_bytes` and `Message.from_bytes` turn messages into bytes for the network and back.
 
