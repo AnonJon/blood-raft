@@ -46,6 +46,12 @@ pub fn Message.to_bytes(m: Message) -> std.bytes.Bytes {
             out.push_u64_le(bytes)
         },
         .Outdated => out.push_byte(7),
+        .AskFirst { last_index, last_term } => {
+            out.push_byte(8)
+            out.push_u64_le(last_index)
+            out.push_u64_le(last_term)
+        },
+        .Willing => out.push_byte(9),
     }
     out
 }
@@ -84,6 +90,8 @@ pub fn Message.from_bytes(bytes: [u8]) -> Message fails { std.Malformed } {
         },
         .Some(6) => .Received { index: number(mut r)?, bytes: number(mut r)? },
         .Some(7) => .Outdated,
+        .Some(8) => .AskFirst { last_index: number(mut r)?, last_term: number(mut r)? },
+        .Some(9) => .Willing,
         _ => fail std.Malformed { at: r.pos() },
     }
     if r.remaining() > 0 { fail std.Malformed { at: r.pos() } }

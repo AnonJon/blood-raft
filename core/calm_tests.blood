@@ -1,0 +1,148 @@
+/// How servers keep from disturbing a group that has a leader, one rule at a time.
+namespace raft
+
+fn first_ask() -> Body { .AskFirst { last_index: 0, last_term: 0 } }
+
+fn five(id: u64) -> Node { Node.build(Config { id, voters: [1, 2, 3, 4, 5] }, Saved {}) }
+
+test "a server asks first, and stands only once more than half would vote for it" {
+    let n = five(1)
+    let _ = wait(mut n)
+    assert n.role() == Role.Follower && n.term() == 0 && n.to_save().is_none()
+    assert bodies(flush(mut n)) == [(i, first_ask()) for i in [2u64, 3, 4, 5]]
+    answer(mut n, 2, .Willing)
+    answer(mut n, 2, .Willing)
+    answer(mut n, 3, .Vote(true))
+    assert n.term() == 0
+    answer(mut n, 4, .Willing)
+    assert n.role() == Role.Candidate && n.to_save() == .Some(only(State { term: 1, vote: .Some(1) }))
+    // What they said before isn't a vote, and neither is what comes late.
+    let _ = flush(mut n)
+    answer(mut n, 5, .Willing)
+    answer(mut n, 2, .Vote(true))
+    assert n.role() == Role.Candidate
+    answer(mut n, 3, .Vote(true))
+    assert n.role() == Role.Leader
+}
+
+test "a server that asked in vain asks again, and the earlier answers don't count" {
+    let n = five(1)
+    let _ = wait(mut n)
+    answer(mut n, 2, .Willing)
+    let _ = flush(mut n)
+    let w = wait(mut n)
+    assert w >= 10 && w < 20 && flush(mut n).len() == 4
+    answer(mut n, 3, .Willing)
+    assert n.term() == 0
+    answer(mut n, 2, .Willing)
+    assert n.term() == 1
+}
+
+test "a candidate that didn't win asks first again" {
+    let n = three(1)
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    let _ = wait(mut n)
+    assert n.role() == Role.Follower && n.term() == 1 && bodies(flush(mut n)) == [(2, first_ask()), (3, first_ask())]
+    // Votes that come only now are from an election it has given up on.
+    answer(mut n, 2, .Vote(true))
+    assert n.role() == Role.Follower
+}
+
+fn willing(mut n: Node) -> bool {
+    answer(mut n, 3, first_ask())
+    bodies(flush(mut n)) == [(3, Body.Willing)]
+}
+
+test "a server isn't willing while it hears from a leader" {
+    let n = three(1)
+    assert willing(mut n)
+    n.receive(Message { from: 2, to: 1, term: 1, body: beat() })
+    let _ = flush(mut n)
+    for _ in 0..9 { n.tick() }
+    assert !willing(mut n)
+    n.receive(Message { from: 2, to: 1, term: 1, body: beat() })
+    let _ = flush(mut n)
+    for _ in 0..9 { n.tick() }
+    assert !willing(mut n) && n.leader() == .Some(2)
+    n.elapsed = 10
+    assert willing(mut n)
+    let l = leader(1, [])
+    assert !willing(mut l) && l.role() == Role.Leader
+}
+
+test "being willing promises nothing, and needs complete entries" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3] }, Saved { state: State { term: 3, vote: .Some(2) }, entries: [e(1, "a"), e(2, "b")] })
+    let before = n.clone()
+    for (index, term) in [(2u64, 2u64), (1, 3), (1, 2), (9, 1)] {
+        n.receive(Message { from: 3, to: 1, term: 3, body: .AskFirst { last_index: index, last_term: term } })
+    }
+    assert bodies(flush(mut n)) == [(3, Body.Willing), (3, Body.Willing)]
+    assert n == before
+}
+
+test "a server that asks hears of a later term, and tells of its own" {
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3] }, Saved { state: State { term: 5 } })
+    n.receive(Message { from: 2, to: 1, term: 4, body: first_ask() })
+    let sent = flush(mut n)
+    assert bodies(sent) == [(2, Body.Vote(false))] && sent[0].term == 5
+    n.receive(Message { from: 2, to: 1, term: 6, body: first_ask() })
+    assert n.term() == 6 && bodies(flush(mut n)) == [(2, Body.Willing)]
+}
+
+test "a server that asks stops when a leader turns up, or a later term" {
+    let n = three(1)
+    let _ = wait(mut n)
+    answer(mut n, 2, beat())
+    answer(mut n, 3, .Willing)
+    assert n.role() == Role.Follower && n.term() == 0 && n.leader() == .Some(2)
+    let _ = wait(mut n)
+    assert n.leader().is_none()
+    n.receive(Message { from: 2, to: 1, term: 4, body: ask() })
+    answer(mut n, 3, .Willing)
+    assert n.term() == 4 && n.role() == Role.Follower
+}
+
+test "a leader gives up once too few answer, and keeps its vote" {
+    let n = leader(1, [])
+    for _ in 0..9 { n.tick() }
+    let _ = flush(mut n)
+    assert n.role() == Role.Leader
+    n.tick()
+    assert n.role() == Role.Follower && n.leader().is_none() && n.term() == 1
+    // Nothing is left to save or send, and it has no other vote to give.
+    assert n.to_save().is_none() && flush(mut n).is_empty()
+    n.receive(Message { from: 2, to: 1, term: 1, body: .AskVote { last_index: 9, last_term: 1 } })
+    assert bodies(flush(mut n)) == [(2, Body.Vote(false))]
+    answer(mut n, 2, .Appended(1))
+    assert n.committed == 0
+    let w = wait(mut n)
+    assert w >= 10 && w < 20
+}
+
+test "a leader stays as long as more than half are there, itself included" {
+    let n = leader(1, [])
+    for _ in 0..50 { n.tick(); answer(mut n, 3, .Appended(1)) }
+    assert n.role() == Role.Leader
+    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4] }, Saved {})
+    lead(mut n)
+    let _ = flush(mut n)
+    answer(mut n, 3, .Vote(true))
+    let _ = flush(mut n)
+    assert n.role() == Role.Leader
+    // Two of four aren't enough.
+    for _ in 0..10 { n.tick(); answer(mut n, 3, .Appended(1)) }
+    assert n.role() == Role.Follower
+    let n = alone(["a"])
+    for _ in 0..50 { n.tick() }
+    assert n.role() == Role.Leader
+}
+
+test "any answer shows that a server is there" {
+    for kind in 0..3 {
+        let body: Body = match kind { 0 => .Appended(0), 1 => .Missing(0), _ => .Received { index: 0, bytes: 0 } }
+        let n = leader(1, [])
+        for _ in 0..30 { n.tick(); answer(mut n, 2, body) }
+        assert n.role() == Role.Leader
+    }
+}

@@ -185,6 +185,7 @@ test "no snapshot is wanted while the last one is being sent, unless that server
     assert !n.wants_snapshot()
     for _ in 0..9 { n.tick() }
     assert !n.wants_snapshot()
+    answer(mut n, 2, .Appended(3))
     n.tick()
     assert n.wants_snapshot()
     answer(mut n, 3, .Received { index: 2, bytes: 1 })

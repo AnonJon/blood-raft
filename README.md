@@ -143,11 +143,11 @@ away for too long gets another server's, and then has to throw away what it had.
   middle of it, so that one can't be noticed.
 - **The last snapshot and the entries since then are kept in memory.** While one is being made and
   saved, it has to fit there several times over.
-- **A leader that's cut off goes on thinking it leads** until it hears from the others. The group may
-  have a newer leader by then, in a later term. Nothing it's given meanwhile gets committed, but what
-  it reads from its own copy may be out of date.
-- **A server that was cut off can force a new election when it comes back,** since it has moved to a
-  later term meanwhile. The group then settles again.
+- **A leader that's cut off goes on thinking it leads** until it has heard nothing from most of the others
+  for `election_ticks`. The group may have a newer leader by then, in a later term. Nothing it's given
+  meanwhile gets committed, but what it reads from its own copy may be out of date.
+- **A server that was cut off doesn't disturb the group when it comes back.** Servers ask the others
+  before they stand for election, and those say no while they hear from a leader.
 - **It trusts the servers in the group.** It doesn't protect against one that lies, and doesn't
   encrypt or authenticate messages.
 - **If you give up waiting for an entry, it may still get committed later.** Proposing it again can then
@@ -161,7 +161,8 @@ away for too long gets another server's, and then has to throw away what it had.
   small cases, such as two elections with a crash. It proves nothing about longer runs or larger groups.
 - **Random failures.** Groups of two to seven servers go through crashes, splits, slow disks, uneven
   clocks, and lost, late and repeated messages, while entries are proposed. Nothing committed is lost or
-  changed, and once the trouble stops, the group commits entries again.
+  changed, and once the trouble stops, the group commits entries again. That's also so when fewer than
+  half stay down or cut off, even if they can still send but not hear, or the other way round.
 - **Power cuts at every step.** On Blood's simulated disk, which can lose or tear whatever wasn't
   flushed, the power goes or the program stops at every single change to the disk. Whole groups also
   run on such disks, with cuts in the middle of saves and disks that fail.
@@ -170,7 +171,7 @@ away for too long gets another server's, and then has to throw away what it had.
   looks for an order in which one correct store could have given all the answers.
 - **Real programs.** `demo/kill_test.py` starts three servers, kills or freezes them at random while
   clients use them, and checks the answers in the same way.
-- **Planted bugs.** 196 bugs were put in on purpose, one at a time. The tests catch each of them.
+- **Planted bugs.** 223 bugs were put in on purpose, one at a time. The tests catch each of them.
 
 ```sh
 blood test --release

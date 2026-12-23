@@ -17,11 +17,24 @@ fn flush(mut n: Node) -> Vec<Message> {
 
 fn bodies(sent: Vec<Message>) -> Vec<(u64, Body)> { [(m.to, m.body.clone()) for m in sent] }
 
-/// Ticks until the server stands for election, and returns how many that took.
-fn wait_out(mut n: Node) -> u64 {
-    let term = n.term()
+/// Ticks until the server has waited long enough for a leader, and returns how many that took.
+fn wait(mut n: Node) -> u64 {
     let ticks: u64 = 0
-    while n.term() == term && ticks < 1000 { n.tick(); ticks += 1 }
+    while ticks < 1000 {
+        n.tick()
+        ticks += 1
+        if n.elapsed == 0 { break }
+    }
+    ticks
+}
+
+/// The same, and then has all others say that they'd vote for it, so that it stands for election.
+fn wait_out(mut n: Node) -> u64 {
+    let ticks = wait(mut n)
+    if n.asking {
+        n.outbox = []
+        for v in n.voters.clone() { n.receive(Message { from: v, to: n.id, term: n.term(), body: .Willing }) }
+    }
     ticks
 }
 
@@ -170,8 +183,10 @@ test "a leader sends heartbeats as often as it was told to, and never stands" {
     let _ = flush(mut n)
     n.receive(Message { from: 2, to: 1, term: 1, body: .Vote(true) })
     let _ = flush(mut n)
+    answer(mut n, 2, .Appended(1))
+    let _ = flush(mut n)
     let beats: Vec<u64> = []
-    for i in 1..31 { n.tick(); if !flush(mut n).is_empty() { beats.push(i) } }
+    for i in 1..31 { n.tick(); answer(mut n, 2, .Appended(1)); if !flush(mut n).is_empty() { beats.push(i) } }
     assert beats == [3, 6, 9, 12, 15, 18, 21, 24, 27, 30]
     assert n.term() == 1
 }
@@ -186,9 +201,9 @@ test "heartbeats and votes given keep a server from standing, but asking in vain
     for _ in 0..9 { n.tick() }
     n.receive(Message { from: 3, to: 1, term: 2, body: ask() })
     for _ in 0..9 { n.tick() }
-    assert n.term() == 2
+    assert n.term() == 2 && !n.asking
     let asked: u64 = 0
-    while n.term() == 2 && asked < 100 {
+    while !n.asking && asked < 100 {
         n.receive(Message { from: 2, to: 1, term: 2, body: ask() })
         n.tick()
         asked += 1

@@ -11,6 +11,9 @@ struct Group {
     up: Vec<bool>,
     /// Servers can only talk to those with the same number here.
     side: Vec<u64>,
+    /// Servers that nothing gets to, and those that nothing gets away from.
+    deaf: Vec<bool>,
+    mute: Vec<bool>,
     flying: Vec<Flying> = [],
     now: u64 = 0,
     led: Vec<(u64, u64)> = [],
@@ -62,6 +65,8 @@ fn group(size: u64, seed: u64, trouble: Trouble) -> Group {
         made: [Made {} for _ in 0..size],
         up: [true for _ in 0..size],
         side: [0 for _ in 0..size],
+        deaf: [false for _ in 0..size],
+        mute: [false for _ in 0..size],
     }
     for i in 0..size { g.nodes.push(Node.build(g.config(i, seed), Saved {})) }
     g
@@ -74,7 +79,11 @@ fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
     let bad = g.trouble.clone()
     if chaos {
         if t.pick(bad.split) == 1 { for s in mut g.side { s = t.pick(2) } }
-        if t.pick(40) == 1 { for s in mut g.side { s = 0 } }
+        if t.pick(bad.split) == 1 {
+            let i = t.pick(size)
+            if t.pick(2) == 1 { g.deaf[i] = true } else { g.mute[i] = true }
+        }
+        if t.pick(40) == 1 { for i in 0..size { g.reconnect(i) } }
         for i in 0..size {
             if g.up[i] { if t.pick(bad.crash) == 1 { g.crash(i, mut t) } } else if t.pick(bad.back) == 1 { g.restart(i) }
         }
@@ -96,7 +105,7 @@ fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
             g.nodes[i].saved(u)
         }
         for m in g.nodes[i].take_messages() {
-            if g.side[i] != g.side[m.to - 1] || (chaos && t.pick(bad.lose) == 1) { continue }
+            if g.side[i] != g.side[m.to - 1] || g.mute[i] || g.deaf[m.to - 1] || (chaos && t.pick(bad.lose) == 1) { continue }
             g.flying.push(Flying { due: g.now + 1 + if chaos { t.pick(bad.delay) } else { 0 }, m: m.clone() })
             if chaos && t.pick(10) == 1 { g.flying.push(Flying { due: g.now + 1 + t.pick(60), m: m.clone() }) }
         }
@@ -112,6 +121,20 @@ fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
         if !chaos && g.nodes[i].log.len() > 200 { g.wrong = "nothing gets trimmed" }
     }
 }
+
+fn Group.reconnect(mut g: Group, i: u64) {
+    g.side[i] = 0
+    g.deaf[i] = false
+    g.mute[i] = false
+}
+
+/// Puts the server at `i` out of reach in one of four ways, and leaves it so.
+fn Group.disable(mut g: Group, i: u64, how: u64) {
+    match how { 0 => g.up[i] = false, 1 => g.deaf[i] = true, 2 => g.mute[i] = true, _ => g.side[i] = 1 }
+}
+
+/// Whether the server at `i` is up and can talk to the others.
+fn Group.is_well(g: Group, i: u64) -> bool { g.up[i] && g.side[i] == 0 && !g.deaf[i] && !g.mute[i] }
 
 fn Group.snapshot(mut g: Group, i: u64) {
     let b = std.bytes.Bytes.new()
@@ -168,18 +191,18 @@ fn Group.restart(mut g: Group, i: u64) {
     }
 }
 
-/// The one leader that every running server agrees on, if there is one.
+/// The one leader that all servers agree on that are up and can talk, if there is one.
 fn Group.leader(g: Group) -> Option<(u64, u64)> {
     let found: Option<(u64, u64)> = .None
     for i in 0..g.nodes.len() {
-        if !g.up[i] { continue }
+        if !g.is_well(i) { continue }
         let .Some(l) = g.nodes[i].leader() else { return .None }
         let here = (g.nodes[i].term(), l)
         if found is .Some(f) && f != here { return .None }
         found = .Some(here)
     }
     let .Some(f) = found else { return .None }
-    if g.up[f.1 - 1] && g.nodes[f.1 - 1].role() == Role.Leader { found } else { .None }
+    if g.is_well(f.1 - 1) && g.nodes[f.1 - 1].role() == Role.Leader { found } else { .None }
 }
 
 /// Puts a group through trouble, then lets it recover, and says what went wrong.
@@ -187,11 +210,12 @@ fn trial(mut t: std.Tape) -> str {
     let sizes: [u64; 5] = [3, 5, 7, 2, 4]
     let g = group(sizes[t.pick(5)], t.draw<u64>(), trouble(mut t))
     for _ in 0..400 { g.step(mut t, true) }
-    // Any fewer than half may stay down.
+    // Any fewer than half may stay down, or cut off in some way.
     let down = t.pick((g.nodes.len() + 1) / 2)
     for i in 0..g.nodes.len() {
-        g.side[i] = 0
-        if i < down { g.up[i] = false } else if !g.up[i] { g.restart(i) }
+        g.reconnect(i)
+        if !g.up[i] { g.restart(i) }
+        if i < down { g.disable(i, t.pick(4)) }
     }
     for _ in 0..400 { g.step(mut t, false) }
     let leader = g.leader()
@@ -207,6 +231,38 @@ fn trial(mut t: std.Tape) -> str {
 
 test "through random failures, no committed entry is lost or changed, and then the group recovers" (seed: u64) {
     verify.property(seed: seed, trials: 300) { mut t => trial(mut t) == "" }
+}
+
+/// Cuts servers off from a group that runs well, and later lets them back.
+fn interruption(mut t: std.Tape) -> str {
+    let sizes: [u64; 4] = [3, 5, 7, 4]
+    let size = sizes[t.pick(4)]
+    let g = group(size, t.draw<u64>(), Trouble { heartbeat: 1 + t.pick(4), ..trouble(mut t) })
+    for _ in 0..200 { g.step(mut t, false) }
+    let .Some(first) = g.leader() else { return "no leader" }
+    let gone: Vec<u64> = []
+    let with_leader = t.pick(2) == 1
+    if with_leader { gone.push(first.1 - 1) }
+    while gone.len() < (size - 1) / 2 {
+        let i = t.pick(size)
+        if i != first.1 - 1 && !gone.contains(i) { gone.push(i) }
+    }
+    for i in gone { g.disable(i, t.pick(4)) }
+    for _ in 0..150 { g.step(mut t, false) }
+    let .Some(second) = g.leader() else { return "no leader while some are gone" }
+    if !with_leader && second != first { return "the leader changed though it was well" }
+    for i in gone {
+        g.reconnect(i)
+        if !g.up[i] { g.restart(i) }
+    }
+    for _ in 0..100 { g.step(mut t, false) }
+    if g.wrong != "" { return g.wrong }
+    if g.leader() != .Some(second) { return "those that came back forced an election" }
+    ""
+}
+
+test "servers that are cut off, in one direction or both, are replaced if they lead, and disturb nobody when they're back" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t => interruption(mut t) == "" }
 }
 
 test "a group replaces a leader that's gone, and the old one follows when it's back" {

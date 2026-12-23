@@ -214,12 +214,14 @@ test "a server that was held up doesn't make up for the ticks it missed" {
     provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimDisk() } { provide { std.sim.NetEnv, std.sys.SimFs } {
         let servers = Vec.new_linear<Server>()
         defer close_all(move servers)
-        servers.push(Server.open(options(3, 0, 1))?)
+        servers.push(Server.open(options(1, 0, 1))?)
         let_pass(mut servers, 0)?
         std.sim.Env.advance(std.time.seconds(10))
-        // Enough turns to stand for election, if each of them was a tick.
+        // Enough turns to stand for election, if each of them was a tick. On its own, it needn't ask first.
         for _ in 0..50 { servers[0].turn(std.time.millis(0))? }
         assert servers[0].status().term == 0
+        let_pass(mut servers, 1100)?
+        assert servers[0].status().term == 1
     } }
 }
 

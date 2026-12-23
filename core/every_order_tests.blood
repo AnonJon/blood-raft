@@ -20,14 +20,15 @@ struct World {
 }
 
 /// How often things may happen: the terms, the times a server stands for election, the crashes, the
-/// proposals, and the snapshots.
+/// proposals, the snapshots, and the times a leader gives up because nobody answers.
 @derive(Copy, Eq, Hash)
-struct Limits { terms: u64 = 0, stands: u64 = 0, crashes: u64 = 0, proposals: u64 = 0, snapshots: u64 = 0 }
+struct Limits { terms: u64 = 0, stands: u64 = 0, crashes: u64 = 0, proposals: u64 = 0, snapshots: u64 = 0, step_downs: u64 = 0 }
 
 @derive(Eq, Hash, Show)
 enum Event {
     /// The server's wait is over, and it stands for election.
     Stand { at: u64 },
+    StepDown { at: u64 },
     Propose { at: u64 },
     Arrive { m: Message },
     /// What the server has to save reaches its disk, so its messages can go out.
@@ -40,7 +41,9 @@ enum Event {
 
 /// `skip_save` plants a bug: messages go out, but nothing reaches the disk.
 /// `agreed` is what was committed before the start.
-struct EveryOrder { limits: Limits, start: Vec<Saved>, agreed: Vec<Entry> = [], skip_save: bool = false }
+/// Servers stand for election without asking first, which leaves nothing out: they can do so at any
+/// moment here. With `ask_first`, they ask.
+struct EveryOrder { limits: Limits, start: Vec<Saved>, agreed: Vec<Entry> = [], skip_save: bool = false, ask_first: bool = false }
 
 fn World.save(mut w: World, at: u64, skip: bool) {
     if w.nodes[at].to_save() is .Some(u) {
@@ -71,7 +74,7 @@ fn World.answer_all(mut w: World) {
             let at = m.to - 1
             // Of what others hear, only these are ever answered.
             let was = w.nodes[at].role()
-            if was != Role.Leader && m.body is .Vote(_) | .Appended(_) | .Missing(_) | .Received { .. } | .Outdated { continue }
+            if was != Role.Leader && m.body is .Vote(_) | .Willing | .Appended(_) | .Missing(_) | .Received { .. } | .Outdated { continue }
             // An old one of these would only take the leader back to parts it already sent.
             if m.body is .Received { bytes, .. } && was == Role.Leader && bytes <= w.nodes[at].peers[m.from - 1].received { continue }
             let (n, answers) = w.hear(m)
@@ -129,7 +132,7 @@ fn send(mut sent: Vec<Message>, m: Message) {
 
 impl verify.Named<Event> for EveryOrder {
     fn action_name(_m: EveryOrder, e: Event) -> str {
-        match e { .Stand(_) => "stand", .Propose(_) => "propose", .Arrive(_) => "arrive", .Save(_) => "save", .Crash(_) => "crash", .Snapshot(_) => "snapshot" }
+        match e { .Stand(_) => "stand", .StepDown(_) => "step down", .Propose(_) => "propose", .Arrive(_) => "arrive", .Save(_) => "save", .Crash(_) => "crash", .Snapshot(_) => "snapshot" }
     }
 }
 
@@ -144,6 +147,7 @@ impl verify.Model<World, Event> for EveryOrder {
         for i in 0..3 {
             let leads = w.nodes[i].role() == Role.Leader
             if !leads && w.nodes[i].term() < m.limits.terms && w.used.stands < m.limits.stands && (i == 0 || !alike) { out.push(.Stand(i)) }
+            if leads && w.used.step_downs < m.limits.step_downs { out.push(.StepDown(i)) }
             if leads && w.used.proposals < m.limits.proposals { out.push(.Propose(i)) }
             if w.nodes[i].to_save().is_some() { out.push(.Save(i)) }
             if w.used.crashes < m.limits.crashes { out.push(.Crash(i)) }
@@ -164,8 +168,11 @@ impl verify.Model<World, Event> for EveryOrder {
         match e {
             .Stand(at) => {
                 x.used.stands += 1
-                x.nodes[at].elapsed = x.nodes[at].timeout - 1
-                x.nodes[at].tick()
+                if m.ask_first { x.nodes[at].ask_first() } else { x.nodes[at].stand() }
+            },
+            .StepDown(at) => {
+                x.used.step_downs += 1
+                x.nodes[at].step_down()
             },
             .Propose(at) => {
                 x.used.proposals += 1
@@ -253,6 +260,14 @@ test "no order of events loses or changes a committed entry: one term, with a pr
 
 test "no order of events loses or changes a committed entry: two terms" {
     assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2 }, start: empty() }) is .Proved { .. }
+}
+
+test "no order of events loses or changes a committed entry: a leader that gives up" {
+    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2, step_downs: 1 }, start: empty() }) is .Proved { .. }
+}
+
+test "no order of events loses or changes a committed entry: servers that ask before they stand" {
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1 }, start: empty(), ask_first: true }) is .Proved { .. }
 }
 
 /// Server 1 led term 1, and server 3 led term 2. Neither got an entry across before both stopped.

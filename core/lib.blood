@@ -95,7 +95,7 @@ pub struct Config {
     pub id: u64,
     /// Every server in the group, this one included. All of them must be given the same ones.
     pub voters: Vec<u64>,
-    /// How many ticks a server waits without hearing from a leader before it stands for election. The
+    /// How many ticks a server waits without hearing from a leader before it tries to become one. The
     /// real wait is random, from this up to twice as long, so that servers seldom stand together. It
     /// should be many times what a message takes to arrive.
     pub election_ticks: u64 = 10,
@@ -132,6 +132,11 @@ pub struct Message { pub from: u64, pub to: u64, pub term: u64, pub body: Body }
 
 @derive(Eq, Ord, Hash, Show)
 pub enum Body {
+    /// Asks whether the receiver would vote for the sender in the next term. Nothing changes yet, so a
+    /// server that can't win doesn't disturb the others.
+    AskFirst { last_index: u64, last_term: u64 },
+    /// It would.
+    Willing,
     /// Asks for a vote. The rest says how far the sender's entries go.
     AskVote { last_index: u64, last_term: u64 },
     Vote { granted: bool },
@@ -201,7 +206,9 @@ pub struct Node {
     /// In the order of `voters`, for a leader. It has a place for itself, which isn't used.
     priv peers: Vec<Peer> = [],
     priv leader: Option<u64> = .None,
-    /// Which of `voters` have voted for this server in this term.
+    /// Whether this server is finding out if it could win an election.
+    priv asking: bool = false,
+    /// Which of `voters` have voted for this server in this term or, while `asking`, would do so.
     priv votes: Vec<bool>,
     /// Ticks since the leader was heard from or, for the leader, since the last heartbeat.
     priv elapsed: u64 = 0,
@@ -268,8 +275,10 @@ pub fn Node.tick(mut n: Node) {
             n.elapsed = 0
             for p in mut n.peers { p.heartbeat = true }
         }
+        // It may still be heard, which keeps the others from electing one that can do more.
+        if !n.is_answered() { n.step_down() }
     } else if n.elapsed >= n.timeout {
-        n.stand()
+        n.ask_first()
     }
 }
 
@@ -288,7 +297,7 @@ pub fn Node.receive(mut n: Node, m: Message) {
     if m.term < n.now.term {
         // The sender is behind. Asking or claiming to lead tells it so; its answers don't matter now.
         match m.body {
-            .AskVote { .. } => n.tell(m.from, .Vote(false)),
+            .AskFirst { .. } | .AskVote { .. } => n.tell(m.from, .Vote(false)),
             .Append { .. } => n.tell(m.from, .Outdated),
             _ => {},
         }
@@ -296,11 +305,14 @@ pub fn Node.receive(mut n: Node, m: Message) {
     }
     if m.term > n.now.term { n.follow(m.term) }
     match m.body {
+        .AskFirst { last_index, last_term } => {
+            // While there's a leader, another election would only get in the way.
+            let led = n.leader.is_some() && n.elapsed < n.election_ticks
+            if !led && n.could_lead(last_index, last_term) { n.tell(m.from, .Willing) }
+        },
+        .Willing => if n.asking { n.count_vote(sender) },
         .AskVote { last_index, last_term } => {
-            // A server with fewer entries could be missing a committed one, so it mustn't lead.
-            let ours = n.term_at(n.last())
-            let complete = last_term > ours || (last_term == ours && last_index >= n.last())
-            let granted = complete && (n.now.vote.is_none() || n.now.vote == .Some(m.from))
+            let granted = n.could_lead(last_index, last_term) && (n.now.vote.is_none() || n.now.vote == .Some(m.from))
             if granted {
                 n.now.vote = .Some(m.from)
                 n.wait_again()
@@ -466,8 +478,33 @@ pub fn Node.term(n: Node) -> u64 { n.now.term }
 /// The leader of this term, once this server has heard from it.
 pub fn Node.leader(n: Node) -> Option<u64> { n.leader }
 
+/// Whether a server with these last entries has all the committed ones that this server knows of. If it
+/// has fewer, it could be missing one, so it mustn't lead.
+priv fn Node.could_lead(n: Node, last_index: u64, last_term: u64) -> bool {
+    let ours = n.term_at(n.last())
+    last_term > ours || (last_term == ours && last_index >= n.last())
+}
+
+/// Whether a leader has lately heard from enough servers to commit anything.
+priv fn Node.is_answered(n: Node) -> bool {
+    let count: u64 = 0
+    for i in 0..n.voters.len() { if n.voters[i] == n.id || n.peers[i].quiet < n.election_ticks { count += 1 } }
+    count * 2 > n.voters.len()
+}
+
+/// Asks the others whether they would vote for this server, and stands for election once enough would.
+fn Node.ask_first(mut n: Node) {
+    n.step_down()
+    n.wait_again()
+    n.asking = true
+    for v in n.voters.clone() {
+        if v != n.id { n.tell(v, .AskFirst { last_index: n.last(), last_term: n.term_at(n.last()) }) }
+    }
+    if place_of(n.voters, n.id) is .Some(me) { n.count_vote(me) }
+}
+
 /// Stands for election in a new term.
-priv fn Node.stand(mut n: Node) {
+fn Node.stand(mut n: Node) {
     n.follow(n.now.term + 1)
     n.role = .Candidate
     n.now.vote = .Some(n.id)
@@ -479,20 +516,27 @@ priv fn Node.stand(mut n: Node) {
 
 /// Joins a later term as a follower that hasn't voted.
 priv fn Node.follow(mut n: Node, term: u64) {
+    n.step_down()
+    n.now = State { term }
+    // The next leader's snapshot may be made up differently.
+    n.incoming = Snapshot {}
+}
+
+/// Goes back to following in the same term, without a leader. Its vote stays given.
+fn Node.step_down(mut n: Node) {
     // A leader's `elapsed` counts something else.
     if n.role == Role.Leader { n.wait_again() }
     n.role = .Follower
-    n.now = State { term }
     n.leader = .None
     n.peers = []
-    // The next leader's snapshot may be made up differently.
-    n.incoming = Snapshot {}
+    n.asking = false
     for v in mut n.votes { v = false }
 }
 
 /// Takes `from` as this term's leader.
 priv fn Node.hear(mut n: Node, from: u64) {
     n.role = .Follower
+    n.asking = false
     n.leader = .Some(from)
     n.wait_again()
 }
@@ -524,7 +568,10 @@ priv fn Node.count_vote(mut n: Node, voter: u64) {
     n.votes[voter] = true
     let count: u64 = 0
     for v in n.votes { if v { count += 1 } }
-    if count * 2 > n.voters.len() {
+    if count * 2 <= n.voters.len() { return }
+    if n.asking {
+        n.stand()
+    } else {
         n.role = .Leader
         n.leader = .Some(n.id)
         n.elapsed = 0
