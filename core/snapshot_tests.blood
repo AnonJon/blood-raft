@@ -1,11 +1,11 @@
 /// Snapshots: making them, starting from them, and sending them to servers that are far behind.
 namespace raft
 
-fn snap(index: u64, term: u64, text: str) -> Snapshot { Snapshot { place: Place { index, term }, data: raw(text) } }
+fn snap(index: u64, term: u64, text: str) -> Snapshot { Snapshot { place: Place { index, term }, members: Members.of(voters([1, 2, 3])), data: raw(text) } }
 
 /// A server that starts from a snapshot of its first two entries, which are from term 1.
 fn from_snapshot(id: u64, term: u64, text: str, entries: Vec<Entry>) -> Node {
-    Node.build(Config { id, voters: [1, 2, 3], batch_bytes: 4 }, Saved { state: State { term }, snapshot: .Some(snap(2, 1, text)), entries: entries.clone() })
+    Node.build(Config { id, members: voters([1, 2, 3]), batch_bytes: 4 }, Saved { state: State { term }, snapshot: .Some(snap(2, 1, text)), entries: entries.clone() })
 }
 
 /// Server 1, just elected by server 2, with a snapshot of its first two entries and its first messages sent.
@@ -17,7 +17,7 @@ fn far_ahead(text: str) -> Node {
 }
 
 fn part(term: u64, place: Place, at: u64, text: str, last: bool) -> Message {
-    Message { from: 1, to: 2, term, body: .Snapshot { place, at, data: raw(text), last } }
+    Message { from: 1, to: 2, term, body: .Snapshot { place, members: Members.of(voters([1, 2, 3])), at, data: raw(text), last } }
 }
 
 fn to(sent: Vec<Message>, id: u64) -> Vec<Body> {
@@ -28,7 +28,7 @@ fn to(sent: Vec<Message>, id: u64) -> Vec<Body> {
 
 /// A server on its own with these entries committed and handed out.
 fn alone(entries: Vec<str>) -> Node {
-    let n = Node.build(Config { id: 1, voters: [1], snapshot_bytes: 50 }, Saved {})
+    let n = Node.build(Config { id: 1, members: voters([1]), snapshot_bytes: 50 }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     for text in entries { let _ = try { n.propose(raw(text))? } }
@@ -45,15 +45,15 @@ test "a snapshot takes the place of what was handed out" {
     // It covers the leader's own entry, `a` and `b`. The other two haven't been handed out.
     n.snapshot(raw("ab"))
     let u = n.to_save() ?? only(State {})
-    assert u == Unsaved { state: State { term: 1, vote: .Some(1) }, snapshot: .Some(snap(3, 1, "ab")), keep: 3, entries: [e(1, "c"), e(1, "d")] }
+    assert u == Unsaved { state: State { term: 1, vote: .Some(1) }, snapshot: .Some(Snapshot { members: Members.of(voters([1])), ..snap(3, 1, "ab") }), keep: 3, entries: [e(1, "c"), e(1, "d")] }
     n.saved(u)
     assert n.to_save().is_none() && texts(mut n) == ["c", "d"]
     // It isn't handed out where it was made, but it is after a restart.
     let disk = Saved {}
     disk.apply(u)?
-    let n = Node.new(Config { id: 1, voters: [1] }, disk.clone())?
+    let n = Node.new(Config { id: 1, members: voters([1]) }, disk.clone())?
     assert n.to_save().is_none()
-    assert n.take_committed() == [Committed.Snapshot { place: Place { index: 3, term: 1 }, data: raw("ab") }]
+    assert n.take_committed() == [Committed.Snapshot { place: Place { index: 3, term: 1 }, members: voters([1]), data: raw("ab") }]
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     assert texts(mut n) == ["c", "d"]
@@ -170,11 +170,11 @@ test "a leader's new snapshot is sent from its start" {
     let _ = n.take_committed()
     n.snapshot(raw("abcdefgh"))
     answer(mut n, 3, .Received { index: 2, bytes: 8 })
-    assert to(flush(mut n), 3) == [Body.Snapshot { place: Place { index: 3, term: 2 }, at: 0, data: raw("abcd"), last: false }]
+    assert to(flush(mut n), 3) == [Body.Snapshot { place: Place { index: 3, term: 2 }, members: Members.of(voters([1, 2, 3])), at: 0, data: raw("abcd"), last: false }]
 }
 
 test "no snapshot is wanted while the last one is being sent, unless that server stops answering" {
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3], snapshot_bytes: 1 }, Saved { state: State { term: 1 }, snapshot: .Some(snap(2, 1, "ab")) })
+    let n = Node.build(Config { id: 1, members: voters([1, 2, 3]), snapshot_bytes: 1 }, Saved { state: State { term: 1 }, snapshot: .Some(snap(2, 1, "ab")) })
     lead(mut n)
     let _ = flush(mut n)
     answer(mut n, 2, .Appended(3))
@@ -195,7 +195,7 @@ test "no snapshot is wanted while the last one is being sent, unless that server
 }
 
 test "another server's snapshot starts the count of bytes again" {
-    let n = Node.build(Config { id: 2, voters: [1, 2, 3], snapshot_bytes: 30 }, Saved {})
+    let n = Node.build(Config { id: 2, members: voters([1, 2, 3]), snapshot_bytes: 30 }, Saved {})
     n.receive(append(1, 0, 0, [e(1, "a"), e(1, "b")], 2))
     let _ = flush(mut n)
     let _ = n.take_committed()
@@ -325,8 +325,8 @@ test "what's on disk changes as asked, or not at all" {
 }
 
 fn why(place: Place, entries: Vec<Entry>) -> Option<BadConfig> {
-    let saved = Saved { state: State { term: 3 }, snapshot: .Some(Snapshot { place }), entries: entries.clone() }
-    (try { Node.new(Config { id: 1, voters: [1] }, move saved)? }).err()
+    let saved = Saved { state: State { term: 3 }, snapshot: .Some(Snapshot { place, members: Members.of(voters([1])) }), entries: entries.clone() }
+    (try { Node.new(Config { id: 1, members: voters([1]) }, move saved)? }).err()
 }
 
 test "a snapshot that can't belong with the rest is refused" {

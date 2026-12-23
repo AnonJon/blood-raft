@@ -78,11 +78,10 @@ const MAX_LINKS: u64 = 200
 
 /// Starts a server on what's in its folder.
 pub fn Server.open(o: Options) -> Server needs { Io, std.sys.Fs } fails { Error } {
-    let voters: Vec<u64> = [i + 1 for i in 0..o.servers.len()]
-    if !voters.contains(o.id) { fail .Config(raft.BadConfig.NotAVoter) }
+    if o.id == 0 || o.id > o.servers.len() { fail .Config(raft.BadConfig.NotAVoter) }
     let (disk, saved) = try { raft.disk.Disk.open(o.dir, o.id)? } catch { e => fail Error.Disk(e) }
     errdefer raft.disk.Disk.close(move disk)
-    let config = raft.Config { id: o.id, voters, heartbeat_ticks: 2, snapshot_bytes: o.snapshot_bytes, seed: o.seed }
+    let config = raft.Config { id: o.id, members: raft.voters([i + 1 for i in 0..o.servers.len()]), heartbeat_ticks: 2, snapshot_bytes: o.snapshot_bytes, seed: o.seed }
     let node = try { raft.Node.new(config, move saved)? } catch { e => fail Error.Config(e) }
     let listener = try { std.sys.Net.listen(o.servers[o.id - 1], std.sys.ListenOptions {})? } catch { e => fail Error.Io(e.kind) }
     errdefer std.sys.Net.close_quiet(move listener)
@@ -217,7 +216,9 @@ fn Server.act(mut s: Server) needs { std.sys.Fs } fails { Error } {
                 let a: Answer = if r is .Some(whole) { s.store.apply(whole) } else { .Unsure }
                 s.settle(place, a)
             },
-            .Snapshot { place, data } => {
+            // This program doesn't change who is in the group yet.
+            .Members { place, .. } => { s.applied = place.index },
+            .Snapshot { place, data, .. } => {
                 s.applied = place.index
                 s.store = Store.from_bytes(data) ?? fail Error.Snapshot
                 s.settle(place, .Unsure)

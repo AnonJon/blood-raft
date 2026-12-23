@@ -1,0 +1,358 @@
+/// How servers join and leave a group, one rule at a time.
+namespace raft
+
+/// Server 1 leads 2 and 3, and has an entry of its own term committed. Server 2 answers, 3 doesn't.
+fn settled() -> Node {
+    let n = leader(1, [])
+    answer(mut n, 2, .Appended(1))
+    let _ = flush(mut n)
+    let _ = n.take_committed()
+    n
+}
+
+/// What comes of asking for `c`: why not, or who is in the group then.
+fn asked(mut n: Node, c: Change) -> str {
+    match try { n.change(c)? } { .Ok(_) => who(n.members()), .Err(why) => "$why" }
+}
+
+fn add(id: u64) -> Change { .Add { id, about: raw("at $id") } }
+
+test "who begins a group is on disk before anything is sent, and only that counts later" {
+    let n = Node.new(Config { id: 1, members: voters([1, 2, 3]) }, Saved {})?
+    let _ = wait(mut n)
+    assert n.take_messages().is_empty()
+    let .Some(u) = n.to_save() else { return std.test.fail_msg("nothing to save") }
+    assert u.snapshot == .Some(Snapshot { members: Members.of(voters([1, 2, 3])) })
+    n.saved(u)
+    assert n.take_messages().len() == 2
+    let disk = Saved {}
+    disk.apply(u)?
+    let again = Node.new(Config { id: 1, members: voters([1, 7]) }, disk)?
+    assert who(again.members()) == "1 2 3" && again.to_save().is_none()
+}
+
+test "only a leader changes the group, and only once an entry of its term is committed" {
+    let n = server(2, 1, [])
+    assert (try { n.change(add(4))? }).err() == .Some(CantChange.NotLeader(.None))
+    n.receive(append(1, 0, 0, [], 0))
+    assert (try { n.change(add(4))? }).err() == .Some(CantChange.NotLeader(.Some(1)))
+    let l = leader(2, [e(1, "old")])
+    assert (try { l.change(add(4))? }).err() == .Some(CantChange.TooEarly)
+    // That more than half have the older one isn't enough.
+    answer(mut l, 2, .Appended(1))
+    assert (try { l.change(add(4))? }).err() == .Some(CantChange.TooEarly)
+    answer(mut l, 2, .Appended(2))
+    assert l.change(add(4))? == Place { index: 3, term: 2 }
+}
+
+test "one change at a time" {
+    let n = settled()
+    assert asked(mut n, add(4)) == "1 2 3 4*"
+    assert (try { n.change(add(5))? }).err() == .Some(CantChange.TooEarly)
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    assert asked(mut n, add(5)) == "1 2 3 4* 5*"
+}
+
+test "an id is never used twice" {
+    let n = settled()
+    assert (try { n.change(add(2))? }).err() == .Some(CantChange.Already)
+    n.change(add(6))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    assert (try { n.change(add(5))? }).err() == .Some(CantChange.Used)
+    assert asked(mut n, .Remove(6)) == "1 2 3"
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(3))
+    assert (try { n.change(add(6))? }).err() == .Some(CantChange.Used)
+    assert asked(mut n, add(7)) == "1 2 3 7*"
+}
+
+test "the ids of those who began the group aren't used again either" {
+    let n = settled()
+    n.change(.Remove(3))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    assert (try { n.change(add(3))? }).err() == .Some(CantChange.Used)
+}
+
+test "a server gets a vote once it has nearly everything" {
+    let n = settled()
+    n.batch_bytes = 100
+    assert (try { n.change(.Promote(2))? }).err() == .Some(CantChange.Already)
+    assert (try { n.change(.Promote(4))? }).err() == .Some(CantChange.NotAMember)
+    n.change(add(4))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    // It hasn't answered yet.
+    assert (try { n.change(.Promote(4))? }).err() == .Some(CantChange.Behind)
+    n.propose(raw("x".repeat(80)))?
+    n.propose(raw("y".repeat(80)))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(4))
+    answer(mut n, 4, .Appended(2))
+    assert (try { n.change(.Promote(4))? }).err() == .Some(CantChange.Behind)
+    answer(mut n, 4, .Appended(3))
+    assert asked(mut n, .Promote(4)) == "1 2 3 4"
+}
+
+test "a server that has nothing yet gets no vote, however little there is" {
+    let n = settled()
+    n.change(add(4))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    answer(mut n, 4, .Blank)
+    assert (try { n.change(.Promote(4))? }).err() == .Some(CantChange.Behind)
+    // That it had nothing may arrive late, or twice.
+    let _ = flush(mut n)
+    answer(mut n, 4, .Appended(2))
+    answer(mut n, 4, .Blank)
+    n.propose(raw("a"))?
+    assert to(flush(mut n), 4) == [.Append { prev_index: 2, prev_term: 1, entries: [e(1, "a")], committed: 2 }]
+}
+
+test "a server that stopped answering gets no vote" {
+    let n = settled()
+    n.change(add(4))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    answer(mut n, 4, .Appended(2))
+    for _ in 0..n.election_ticks {
+        n.tick()
+        answer(mut n, 2, .Appended(2))
+    }
+    assert (try { n.change(.Promote(4))? }).err() == .Some(CantChange.Behind)
+}
+
+test "a change that would leave too few that answer is refused" {
+    let n = settled()
+    // Server 3 has never answered, so without 2 there's only 1 of 2.
+    assert (try { n.change(.Remove(2))? }).err() == .Some(CantChange.TooFew)
+    assert (try { n.change(.Remove(4))? }).err() == .Some(CantChange.NotAMember)
+    assert who(n.members()) == "1 2 3"
+    assert asked(mut n, .Remove(3)) == "1 2"
+}
+
+test "the last server with a vote can't be taken out" {
+    let n = Node.build(Config { id: 1, members: voters([1]) }, Saved {})
+    let _ = wait_out(mut n)
+    let _ = flush(mut n)
+    let _ = flush(mut n)
+    assert n.role() == Role.Leader
+    assert (try { n.change(.Remove(1))? }).err() == .Some(CantChange.TooFew)
+    n.change(add(2))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    assert (try { n.change(.Remove(1))? }).err() == .Some(CantChange.TooFew)
+    assert who(n.members()) == "1 2*"
+}
+
+test "a server without a vote doesn't count, and never stands" {
+    let n = settled()
+    n.change(add(4))?
+    let _ = flush(mut n)
+    answer(mut n, 4, .Appended(2))
+    assert n.take_committed().is_empty()
+    answer(mut n, 2, .Appended(2))
+    assert texts(mut n) == ["1 2 3 4*"]
+    let v = Node.build(Config { id: 4, members: [] }, Saved { snapshot: .Some(Snapshot { members: Members.of(n.members()) }) })
+    for _ in 0..100 { v.tick() }
+    assert flush(mut v).is_empty() && v.role() == Role.Follower && v.term() == 0
+}
+
+test "a change of one vote counts as soon as it's in the log" {
+    let n = settled()
+    n.change(add(4))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    answer(mut n, 4, .Appended(2))
+    n.change(.Promote(4))?
+    let _ = flush(mut n)
+    let _ = n.take_committed()
+    // It takes three of the four now.
+    answer(mut n, 4, .Appended(3))
+    assert n.take_committed().is_empty()
+    answer(mut n, 2, .Appended(3))
+    assert texts(mut n) == ["1 2 3 4"]
+}
+
+test "a new server knows nothing until it's told who is in the group, and then gets everything" {
+    let nodes: Vec<Node> = [server(1, 0, []), server(2, 0, []), server(3, 0, []), Node.new(Config { id: 4, members: [] }, Saved {})?]
+    for _ in 0..100 { nodes[3].tick() }
+    assert flush(mut nodes[3]).is_empty() && nodes[3].members().is_empty()
+    lead(mut nodes[0])
+    talk(mut nodes)
+    nodes[0].propose(raw("a"))?
+    talk(mut nodes)
+    nodes[0].change(add(4))?
+    talk(mut nodes)
+    assert nodes[3].members() == [Member { id: 1 }, Member { id: 2 }, Member { id: 3 }, Member { id: 4, votes: false, about: raw("at 4") }]
+    assert texts(mut nodes[3]) == ["a", "1 2 3 4*"]
+    nodes[0].change(.Promote(4))?
+    talk(mut nodes)
+    assert who(nodes[3].members()) == "1 2 3 4"
+}
+
+test "a long list of servers takes room in a message" {
+    let n = settled()
+    answer(mut n, 2, .Appended(1))
+    n.batch_bytes = 200
+    n.change(.Add { id: 4, about: raw("x".repeat(200)) })?
+    n.propose(raw("a"))?
+    let .Append { entries, .. } = to(flush(mut n), 2)[0].clone() else { return std.test.fail_msg("no entries") }
+    assert entries.len() == 1
+}
+
+test "only those with a vote are asked for one" {
+    let some = Members.of([Member { id: 1 }, Member { id: 2 }, Member { id: 3, votes: false }])
+    let n = Node.build(Config { id: 1, members: [] }, Saved { snapshot: .Some(Snapshot { members: some }) })
+    let _ = wait(mut n)
+    assert bodies(flush(mut n)) == [(2, first_ask())]
+    answer(mut n, 2, .Willing)
+    assert bodies(flush(mut n)) == [(2, ask())]
+}
+
+test "what's on disk has to say who is in the group" {
+    let saved = Saved { snapshot: .Some(Snapshot {}) }
+    assert (try { Node.new(Config { id: 1, members: voters([1]) }, saved)? }).err() == .Some(BadConfig.Entries)
+}
+
+test "a change that's lost is undone, also right after a snapshot" {
+    let n = server(2, 1, [])
+    let without = Entry { term: 1, content: .Members(Members { list: voters([1, 2]), highest: 3 }) }
+    n.receive(append(1, 0, 0, [first(1), e(1, "a")], 2))
+    let _ = flush(mut n)
+    assert texts(mut n) == ["a"]
+    n.receive(append(1, 2, 1, [without], 2))
+    n.snapshot(raw("s"))
+    let _ = flush(mut n)
+    assert who(n.members()) == "1 2"
+    n.receive(append(2, 2, 1, [first(2)], 2))
+    assert who(n.members()) == "1 2 3"
+}
+
+test "a change that's lost is undone" {
+    let n = server(2, 1, [])
+    let without = Entry { term: 1, content: .Members(Members { list: voters([1, 2]), highest: 3 }) }
+    n.receive(append(1, 0, 0, [first(1), without], 1))
+    let _ = flush(mut n)
+    assert who(n.members()) == "1 2"
+    n.receive(append(2, 1, 1, [first(2)], 1))
+    assert who(n.members()) == "1 2 3"
+}
+
+test "a snapshot says who was in the group at its place, not who is now" {
+    let n = settled()
+    n.propose(raw("a"))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    let _ = n.take_committed()
+    n.change(add(4))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(3))
+    n.snapshot(raw("s"))
+    assert n.snapshot.members == Members.of(voters([1, 2, 3])) && who(n.members()) == "1 2 3 4*"
+    let _ = n.take_committed()
+    n.snapshot(raw("t"))
+    assert who(n.snapshot.members.list) == "1 2 3 4*" && n.snapshot.members.highest == 4
+    // What came before isn't kept.
+    assert n.groups.len() == 1
+}
+
+test "a leader that's taken out leads until that's committed, and then never again" {
+    let n = settled()
+    answer(mut n, 3, .Appended(1))
+    n.change(.Remove(1))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    // Its own copy doesn't count anymore, so this takes both others.
+    assert n.role() == Role.Leader && n.take_committed().is_empty()
+    answer(mut n, 3, .Appended(2))
+    assert n.role() == Role.Follower && texts(mut n) == ["2 3"]
+    let term = n.term()
+    for _ in 0..100 { n.tick() }
+    assert n.term() == term && n.role() == Role.Follower && flush(mut n).is_empty()
+}
+
+test "a server that may be taken out can still be elected to finish that" {
+    let without = Entry { term: 1, content: .Members(Members { list: voters([2, 3]), highest: 3 }) }
+    let n = server(1, 1, [first(1), without])
+    let _ = wait_out(mut n)
+    assert n.role() == Role.Candidate
+    let _ = flush(mut n)
+    answer(mut n, 2, .Vote(true))
+    assert n.role() == Role.Candidate
+    answer(mut n, 3, .Vote(true))
+    assert n.role() == Role.Leader
+}
+
+test "a server that's taken out is told so, and then left alone" {
+    let n = settled()
+    answer(mut n, 3, .Appended(1))
+    n.change(.Remove(3))?
+    assert !to(flush(mut n), 3).is_empty()
+    answer(mut n, 2, .Appended(2))
+    answer(mut n, 3, .Appended(2))
+    // It knows about the change, but not yet that it's committed.
+    assert !to(flush(mut n), 3).is_empty()
+    answer(mut n, 3, .Appended(2))
+    for _ in 0..3 {
+        n.tick()
+        answer(mut n, 2, .Appended(2))
+    }
+    assert to(flush(mut n), 3).is_empty() && n.peers.len() == 1
+}
+
+/// A leader that has just taken out server 3, which had everything until then.
+fn parting() -> Node {
+    let n = settled()
+    answer(mut n, 3, .Appended(1))
+    let _ = flush(mut n)
+    answer(mut n, 3, .Appended(1))
+    let _ = try { n.change(.Remove(3))? }
+    n
+}
+
+/// Whether the leader still sends to server 3 after a tick.
+fn still_sends(n: Node) -> bool {
+    let later = n.clone()
+    later.tick()
+    later.peer(3).is_some()
+}
+
+test "a server that's taken out isn't left alone too early" {
+    let n = parting()
+    // It hasn't been told yet.
+    assert still_sends(n)
+    let _ = flush(mut n)
+    answer(mut n, 3, .Appended(2))
+    answer(mut n, 2, .Appended(2))
+    // It doesn't know yet that it's committed.
+    assert still_sends(n)
+    let _ = flush(mut n)
+    // That may get lost.
+    assert still_sends(n)
+    answer(mut n, 3, .Appended(2))
+    assert !still_sends(n)
+    // Knowing what's committed doesn't help if it's missing the change itself.
+    let n = parting()
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    n.tick()
+    let _ = flush(mut n)
+    answer(mut n, 3, .Missing(1))
+    assert still_sends(n)
+}
+
+test "a server that's taken out and doesn't answer is given up on" {
+    let n = settled()
+    n.change(.Remove(3))?
+    let _ = flush(mut n)
+    answer(mut n, 2, .Appended(2))
+    for _ in 0..n.election_ticks {
+        assert n.role() == Role.Leader
+        n.tick()
+        answer(mut n, 2, .Appended(2))
+    }
+    assert to(flush(mut n), 3).is_empty() && n.peers.len() == 1
+}

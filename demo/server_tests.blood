@@ -295,7 +295,7 @@ test "messages arrive whole and in order, however the connection cuts them up" (
             if came == 2000 { break }
             // More at a time than fits in a window, now and then.
             if sent < 2000 && a.waiting() < 400000 {
-                a.send(raft.Message { from: 2, to: 1, term: sent, body: .Snapshot { place: raft.Place {}, at: sent, data: [7 for _ in 0..sent % 700], last: false } })
+                a.send(raft.Message { from: 2, to: 1, term: sent, body: .Snapshot { place: raft.Place {}, members: raft.Members {}, at: sent, data: [7 for _ in 0..sent % 700], last: false } })
                 sent += 1
             }
             let now = std.sys.Clock.now()
@@ -391,7 +391,7 @@ test "what waits for a server that takes nothing doesn't grow forever" {
         let l = Link.dial(1, std.sys.SocketAddr.localhost(PORT), 0, 1, mut poller)?
         let data: Vec<u8> = [7 for _ in 0..1000000]
         for _ in 0..50 {
-            l.send(raft.Message { from: 2, to: 1, term: 1, body: .Snapshot { place: raft.Place {}, at: 0, data: data.clone(), last: false } })
+            l.send(raft.Message { from: 2, to: 1, term: 1, body: .Snapshot { place: raft.Place {}, members: raft.Members {}, at: 0, data: data.clone(), last: false } })
             l.push(mut poller, 0)
         }
         assert l.waiting() > 5000000 && l.waiting() < 12000000

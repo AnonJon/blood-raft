@@ -66,7 +66,7 @@ struct Group {
 struct Trouble { stop: u64, back: u64, lose: u64, cut: u64, fault: u64, snapshot: u64 }
 
 fn config(size: u64, i: u64, seed: u64, snapshot_bytes: u64) -> raft.Config {
-    raft.Config { id: i + 1, voters: [v + 1 for v in 0..size], seed, batch_bytes: 100, snapshot_bytes }
+    raft.Config { id: i + 1, members: raft.voters([v + 1 for v in 0..size]), seed, batch_bytes: 100, snapshot_bytes }
 }
 
 /// Makes the next few things that change the disk go wrong, perhaps.
@@ -181,6 +181,7 @@ fn Group.step(mut g: Group, shelf: std.sync.Shared<std.sync.Mutex<Disks>>, chaos
 fn Group.hand_out(mut g: Group, i: u64) {
     for c in g.servers[i].node.take_committed() {
         match c {
+            .Members { .. } => {},
             .Snapshot { data, .. } => {
                 g.servers[i].count = std.bytes.load_u64_le(data, 0)
                 g.servers[i].hash = std.bytes.load_u64_le(data, 8)

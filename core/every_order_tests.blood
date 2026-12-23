@@ -20,9 +20,10 @@ struct World {
 }
 
 /// How often things may happen: the terms, the times a server stands for election, the crashes, the
-/// proposals, the snapshots, and the times a leader gives up because nobody answers.
+/// proposals, the snapshots, the times a leader gives up because nobody answers, and the changes to who
+/// is in the group.
 @derive(Copy, Eq, Hash)
-struct Limits { terms: u64 = 0, stands: u64 = 0, crashes: u64 = 0, proposals: u64 = 0, snapshots: u64 = 0, step_downs: u64 = 0 }
+struct Limits { terms: u64 = 0, stands: u64 = 0, crashes: u64 = 0, proposals: u64 = 0, snapshots: u64 = 0, step_downs: u64 = 0, changes: u64 = 0 }
 
 @derive(Eq, Hash, Show)
 enum Event {
@@ -30,6 +31,7 @@ enum Event {
     Stand { at: u64 },
     StepDown { at: u64 },
     Propose { at: u64 },
+    Change { at: u64, c: Change },
     Arrive { m: Message },
     /// What the server has to save reaches its disk, so its messages can go out.
     Save { at: u64 },
@@ -43,22 +45,37 @@ enum Event {
 /// `agreed` is what was committed before the start.
 /// Servers stand for election without asking first, which leaves nothing out: they can do so at any
 /// moment here. With `ask_first`, they ask.
-struct EveryOrder { limits: Limits, start: Vec<Saved>, agreed: Vec<Entry> = [], skip_save: bool = false, ask_first: bool = false }
+/// `changes` are the ones that leaders may make. `hasty` plants another bug: they don't wait until
+/// that's safe.
+/// `order` says who stands for election first, and who does after that, as far as it goes. Where
+/// servers start out the same and could trade places, one of them may as well be the first.
+/// `before` is what has happened already.
+struct EveryOrder {
+    limits: Limits,
+    start: Vec<Saved>,
+    agreed: Vec<Entry> = [],
+    skip_save: bool = false,
+    ask_first: bool = false,
+    changes: Vec<Change> = [],
+    hasty: bool = false,
+    order: Vec<u64> = [],
+    before: Vec<Event> = [],
+}
 
 fn World.save(mut w: World, at: u64, skip: bool) {
     if w.nodes[at].to_save() is .Some(u) {
-        if !skip { store(mut w.disks[at], u) }
+        if !skip && !store(mut w.disks[at], u) { w.split = true }
         w.nodes[at].saved(u)
     }
 }
 
-/// Does to `d` what `u` asks. If that can't be done, `d` ends up empty, which later shows.
-fn store(mut d: Saved, u: Unsaved) { let _ = try { d.apply(u)? } catch { std.Malformed { .. } => { d = Saved {} } } }
+/// Does to `d` what `u` asks, and says whether that can be done.
+fn store(mut d: Saved, u: Unsaved) -> bool { (try { d.apply(u)? }).is_ok() }
 
 /// What a server makes from these entries.
 fn made(entries: [Entry]) -> Vec<u8> {
     let out: Vec<u8> = []
-    for e in entries { if e.data is .Some(d) { out.append_copy(d) } }
+    for e in entries { if e.content is .Data(d) { out.append_copy(d) } }
     out
 }
 
@@ -74,9 +91,10 @@ fn World.answer_all(mut w: World) {
             let at = m.to - 1
             // Of what others hear, only these are ever answered.
             let was = w.nodes[at].role()
-            if was != Role.Leader && m.body is .Vote(_) | .Willing | .Appended(_) | .Missing(_) | .Received { .. } | .Outdated { continue }
+            if was != Role.Leader && m.body is .Vote(_) | .Willing | .Appended(_) | .Missing(_) | .Blank | .Received { .. } | .Outdated { continue }
             // An old one of these would only take the leader back to parts it already sent.
-            if m.body is .Received { bytes, .. } && was == Role.Leader && bytes <= w.nodes[at].peers[m.from - 1].received { continue }
+            if m.body is .Received { bytes, .. } && was == Role.Leader && bytes <= w.received(at, m.from) { continue }
+            if w.is_old(m) { continue }
             let (n, answers) = w.hear(m)
             if n != w.nodes[at] {
                 if was != Role.Leader || n.role() != Role.Leader { continue }
@@ -88,6 +106,27 @@ fn World.answer_all(mut w: World) {
         for m in new { send(mut w.sent, m); more = true }
     }
 }
+
+/// Who is in the group after this many of the entries that were agreed on.
+fn World.members_at(w: World, began: Members, index: u64) -> Members {
+    let now = began.clone()
+    for i in 0..index { if w.agreed[i].content is .Members(g) { now = g.clone() } }
+    now
+}
+
+/// Whether `m` has nothing to say anymore, as far as that can be told without trying: it's from an earlier
+/// term and was answered, or from a new server that has since been sent who is in the group.
+fn World.is_old(w: World, m: Message) -> bool {
+    let n = w.nodes[m.to - 1]
+    if m.term < n.term() {
+        let answer: Body = match m.body { .AskFirst { .. } | .AskVote { .. } => .Vote(false), .Append { .. } => .Outdated, _ => return true }
+        return w.sent.any { s => s.from == m.to && s.to == m.from && s.term == n.term() && s.body == answer }
+    }
+    m.body is .Blank && w.sent.any { s => s.from == m.to && s.to == m.from && s.body is .Snapshot { .. } }
+}
+
+/// How many bytes of its snapshot the leader at `at` knows that `id` has.
+fn World.received(w: World, at: u64, id: u64) -> u64 { if w.nodes[at].peer(id) is .Some(i) { w.nodes[at].peers[i].received } else { 0 } }
 
 /// What becomes of the server that gets `m`, and what it sends.
 fn World.hear(w: World, m: Message) -> (Node, Vec<Message>) {
@@ -114,7 +153,7 @@ fn settle(mut n: Node) {
 
 /// Entries go one in a message, and snapshots byte by byte, so that they can arrive apart.
 fn start(i: u64, disk: Saved) -> Node {
-    let n = Node.build(Config { id: i + 1, voters: [1, 2, 3], batch_bytes: 0 }, disk.clone())
+    let n = Node.build(Config { id: i + 1, members: [], batch_bytes: 0 }, disk.clone())
     settle(mut n)
     n
 }
@@ -132,23 +171,24 @@ fn send(mut sent: Vec<Message>, m: Message) {
 
 impl verify.Named<Event> for EveryOrder {
     fn action_name(_m: EveryOrder, e: Event) -> str {
-        match e { .Stand(_) => "stand", .StepDown(_) => "step down", .Propose(_) => "propose", .Arrive(_) => "arrive", .Save(_) => "save", .Crash(_) => "crash", .Snapshot(_) => "snapshot" }
+        match e { .Stand(_) => "stand", .StepDown(_) => "step down", .Propose(_) => "propose", .Change { .. } => "change", .Arrive(_) => "arrive", .Save(_) => "save", .Crash(_) => "crash", .Snapshot(_) => "snapshot" }
     }
 }
 
 impl verify.Model<World, Event> for EveryOrder {
     fn init(m: EveryOrder, mut out: Vec<World>) {
-        out.push(World { nodes: [start(i, m.start[i]) for i in 0..3], disks: m.start.clone(), made: [[], [], []], sent: [], led: [], agreed: m.agreed.clone(), used: Limits {} })
+        let w = World { nodes: [start(i, m.start[i]) for i in 0..m.start.len()], disks: m.start.clone(), made: [[] for _ in m.start], sent: [], led: [], agreed: m.agreed.clone(), used: Limits {} }
+        for e in m.before { if m.step(w, e) is .Some(x) { w = move x } }
+        out.push(w)
     }
 
     fn actions(m: EveryOrder, w: World, mut out: Vec<Event>) {
-        // Servers that start out the same can trade places, so the first to stand may as well be this one.
-        let alike = w.used.stands == 0 && m.start[0] == m.start[1] && m.start[1] == m.start[2]
-        for i in 0..3 {
+        for i in 0..w.nodes.len() {
             let leads = w.nodes[i].role() == Role.Leader
-            if !leads && w.nodes[i].term() < m.limits.terms && w.used.stands < m.limits.stands && (i == 0 || !alike) { out.push(.Stand(i)) }
+            if !leads && w.nodes[i].may_lead() && w.nodes[i].term() < m.limits.terms && w.used.stands < m.limits.stands && (w.used.stands >= m.order.len() || m.order[w.used.stands] == i + 1) { out.push(.Stand(i)) }
             if leads && w.used.step_downs < m.limits.step_downs { out.push(.StepDown(i)) }
             if leads && w.used.proposals < m.limits.proposals { out.push(.Propose(i)) }
+            if leads && w.used.changes < m.limits.changes { for c in m.changes { out.push(.Change { at: i, c: c.clone() }) } }
             if w.nodes[i].to_save().is_some() { out.push(.Save(i)) }
             if w.used.crashes < m.limits.crashes { out.push(.Crash(i)) }
             if w.used.snapshots < m.limits.snapshots && w.nodes[i].taken > w.nodes[i].snapshot.place.index { out.push(.Snapshot(i)) }
@@ -158,6 +198,7 @@ impl verify.Model<World, Event> for EveryOrder {
 
     fn step(m: EveryOrder, w: World, e: Event) -> Option<World> {
         if e is .Arrive(got) {
+            if w.is_old(got) { return .None }
             // Most messages have nothing left to say, and this is quicker than finding that out below.
             let (n, answers) = w.hear(got)
             let news = n != w.nodes[got.to - 1]
@@ -178,6 +219,10 @@ impl verify.Model<World, Event> for EveryOrder {
                 x.used.proposals += 1
                 let _ = try { x.nodes[at].propose([x.used.proposals.to_u8()])? }
             },
+            .Change { at, c } => {
+                x.used.changes += 1
+                if m.hasty { force(mut x.nodes[at], c) } else if (try { x.nodes[at].change(c)? }).is_err() { return .None }
+            },
             .Arrive(sent) => x.nodes[sent.to - 1].receive(sent),
             .Save(at) => {
                 x.save(at, m.skip_save)
@@ -195,7 +240,7 @@ impl verify.Model<World, Event> for EveryOrder {
         // Whatever can be sent is sent at once, heartbeats too. That leaves nothing out, since a
         // message may still arrive late or never. Without a crash to come, it's the same for saving:
         // all that a slow disk does is to hold messages back.
-        for i in 0..3 {
+        for i in 0..x.nodes.len() {
             if x.used.crashes == m.limits.crashes { while x.nodes[i].to_save().is_some() { x.save(i, m.skip_save) } }
             if x.nodes[i].role() == Role.Leader { x.nodes[i].tick() }
             for s in x.nodes[i].take_messages() { send(mut x.sent, s) }
@@ -204,14 +249,19 @@ impl verify.Model<World, Event> for EveryOrder {
         x.answer_all()
         for n in x.nodes {
             if n.role() == Role.Leader && !x.led.contains((n.term(), n.id)) { x.led.push((n.term(), n.id)) }
+            if n.committed > n.last() {
+                x.split = true
+                break
+            }
             for i in n.start.index..n.committed {
                 let here = n.log[i - n.start.index].clone()
                 if i == x.agreed.len() { x.agreed.push(here) } else if i > x.agreed.len() || x.agreed[i] != here { x.split = true }
             }
         }
-        for i in 0..3 {
+        for i in 0..x.nodes.len() {
             for c in x.nodes[i].take_committed() {
                 match c {
+                    .Members { .. } => {},
                     .Entry { data, .. } => x.made[i].append_copy(data),
                     .Snapshot { data, .. } => x.made[i] = data.clone(),
                 }
@@ -223,12 +273,27 @@ impl verify.Model<World, Event> for EveryOrder {
         if x == w { .None } else { .Some(x) }
     }
 
-    fn check(_m: EveryOrder, w: World, mut broken: Vec<verify.FailureId>) {
+    fn check(m: EveryOrder, w: World, mut broken: Vec<verify.FailureId>) {
         for i in 1..w.led.len() {
             if w.led[i].0 == w.led[i - 1].0 { broken.push(verify.FailureId.invariant("leader", .Custom("two in one term"))) }
         }
-        if w.split { broken.push(verify.FailureId.invariant("entries", .Custom("two committed in one place"))) }
+        if w.split {
+            broken.push(verify.FailureId.invariant("entries", .Custom("two committed in one place")))
+            return
+        }
         for a in w.nodes {
+            // What a server goes by has to be what its entries say, and those that came before them.
+            if a.is_blank() {
+                if !a.snapshot.members.list.is_empty() { broken.push(verify.FailureId.invariant("members", .Custom("told, but not used"))) }
+            } else {
+                let began = m.start[0].snapshot ?? Snapshot {}
+                if a.snapshot.members != w.members_at(began.members, a.snapshot.place.index) {
+                    broken.push(verify.FailureId.invariant("members", .Custom("a snapshot has the wrong ones")))
+                }
+                let now = w.members_at(began.members, a.committed)
+                for k in a.committed..a.last() { if a.log[k - a.start.index].content is .Members(g) { now = g.clone() } }
+                if a.group() != now { broken.push(verify.FailureId.invariant("members", .Custom("not what the entries say"))) }
+            }
             if a.leader() is .Some(l) && !w.led.contains((a.term(), l)) {
                 broken.push(verify.FailureId.invariant("leader", .Custom("believed, but never elected")))
             }
@@ -251,32 +316,43 @@ fn explore(move m: EveryOrder) -> verify.Proof<Event> {
     verify.spec<EveryOrder, World, Event>(move m).try_explore(.{ name: "every order", max_states: .Some(3000000) }).verdict
 }
 
-fn empty() -> Vec<Saved> { [Saved {} for _ in 0..3] }
+/// The disk of a server that began a group with these.
+fn founder(members: Vec<Member>) -> Saved { Saved { snapshot: .Some(Snapshot { members: Members.of(members) }) } }
+
+fn empty() -> Vec<Saved> { [founder(voters([1, 2, 3])) for _ in 0..3] }
+
+/// Makes the group what `c` asks at once, however many changes are under way.
+fn force(mut n: Node, c: Change) {
+    let g = n.group().to_owned()
+    if c is .Remove(id) { g.list = [m.clone() for m in g.list if m.id != id] }
+    let _ = n.adopt(g)
+}
 
 test "no order of events loses or changes a committed entry: one term, with a proposal and a crash" {
     // Anything short of all of them, such as running out of room, isn't `Proved`.
-    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1, proposals: 1 }, start: empty() }) is .Proved { .. }
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1, proposals: 1 }, start: empty(), order: [1] }) is .Proved { .. }
 }
 
 test "no order of events loses or changes a committed entry: two terms" {
-    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2 }, start: empty() }) is .Proved { .. }
+    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2 }, start: empty(), order: [1] }) is .Proved { .. }
 }
 
 test "no order of events loses or changes a committed entry: a leader that gives up" {
-    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2, step_downs: 1 }, start: empty() }) is .Proved { .. }
+    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2, step_downs: 1 }, start: empty(), order: [1] }) is .Proved { .. }
 }
 
 test "no order of events loses or changes a committed entry: servers that ask before they stand" {
-    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1 }, start: empty(), ask_first: true }) is .Proved { .. }
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1 }, start: empty(), order: [1], ask_first: true }) is .Proved { .. }
 }
 
 /// Server 1 led term 1, and server 3 led term 2. Neither got an entry across before both stopped.
 /// If server 1 leads next, then more than half can get its entry, and server 3 can still replace it.
 fn torn() -> Vec<Saved> {
+    let began = founder(voters([1, 2, 3]))
     [
-        Saved { state: State { term: 2 }, entries: [Entry { term: 1, data: .Some([7]) }] },
-        Saved { state: State { term: 2, vote: .Some(3) } },
-        Saved { state: State { term: 2, vote: .Some(3) }, entries: [Entry { term: 2, data: .None }] },
+        Saved { state: State { term: 2 }, entries: [Entry { term: 1, content: .Data([7]) }], ..began.clone() },
+        Saved { state: State { term: 2, vote: .Some(3) }, ..began.clone() },
+        Saved { state: State { term: 2, vote: .Some(3) }, entries: [Entry { term: 2, content: .Nothing }], ..began },
     ]
 }
 
@@ -285,26 +361,77 @@ test "no order of events loses or changes a committed entry: servers that start 
 }
 
 test "no order of events loses or changes a committed entry: with a snapshot" {
-    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 1, crashes: 1, proposals: 1, snapshots: 1 }, start: empty() }) is .Proved { .. }
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 1, crashes: 1, proposals: 1, snapshots: 1 }, start: empty(), order: [1] }) is .Proved { .. }
 }
 
 /// Two entries are committed. Server 1 has a snapshot of them, server 2 has the entries, and server 3
 /// has others that were never committed.
 fn behind() -> Vec<Saved> {
-    let old = Entry { term: 1, data: .Some([1]) }
+    let old = Entry { term: 1, content: .Data([1]) }
+    let began = founder(voters([1, 2, 3]))
+    let members = Members.of(voters([1, 2, 3]))
     [
-        Saved { state: State { term: 2 }, snapshot: .Some(Snapshot { place: Place { index: 2, term: 2 }, data: [1, 2] }) },
-        Saved { state: State { term: 2 }, entries: both() },
-        Saved { state: State { term: 1 }, entries: [old, Entry { term: 1, data: .Some([8]) }, Entry { term: 1, data: .Some([9]) }] },
+        Saved { state: State { term: 2 }, snapshot: .Some(Snapshot { place: Place { index: 2, term: 2 }, members, data: [1, 2] }) },
+        Saved { state: State { term: 2 }, entries: both(), ..began.clone() },
+        Saved { state: State { term: 1 }, entries: [old, Entry { term: 1, content: .Data([8]) }, Entry { term: 1, content: .Data([9]) }], ..began },
     ]
 }
 
-fn both() -> Vec<Entry> { [Entry { term: 1, data: .Some([1]) }, Entry { term: 2, data: .Some([2]) }] }
+fn both() -> Vec<Entry> { [Entry { term: 1, content: .Data([1]) }, Entry { term: 2, content: .Data([2]) }] }
 
 test "no order of events loses or changes a committed entry: a server that needs a snapshot" {
     assert explore(EveryOrder { limits: Limits { terms: 3, stands: 2, crashes: 1 }, start: behind(), agreed: both() }) is .Proved { .. }
 }
 
 test "a server that doesn't save is caught" {
-    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1 }, start: empty(), skip_save: true }) is .Violated { .. }
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 2, crashes: 1 }, start: empty(), order: [1], skip_save: true }) is .Violated { .. }
+}
+
+/// Servers 1 and 2 are a group. Server 3 is new, and knows nothing.
+fn joining() -> Vec<Saved> { [founder(voters([1, 2])), founder(voters([1, 2])), Saved {}] }
+
+test "no order of events loses or changes a committed entry: a server is added and gets a vote" {
+    let changes: Vec<Change> = [Change.Add { id: 3, about: [] }, Change.Promote(3)]
+    assert explore(EveryOrder { limits: Limits { terms: 1, stands: 1, crashes: 1, changes: 2 }, start: joining(), order: [1], changes }) is .Proved { .. }
+}
+
+/// Server 3 is in the group, but has no vote yet.
+fn waiting() -> Vec<Saved> { [founder([Member { id: 1 }, Member { id: 2 }, Member { id: 3, votes: false }]) for _ in 0..3] }
+
+test "no order of events loses or changes a committed entry: elections while a server gets a vote" {
+    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2, changes: 1 }, start: waiting(), order: [1], changes: [.Promote(3)] }) is .Proved { .. }
+}
+
+test "no order of events loses or changes a committed entry: elections while a server is taken out" {
+    assert explore(EveryOrder { limits: Limits { terms: 2, stands: 2, changes: 1 }, start: empty(), order: [1], changes: [.Remove(1), .Remove(2)] }) is .Proved { .. }
+}
+
+/// Server 1 led term 1, and took out server 2 just before it was cut off. Nobody else knows.
+fn siblings() -> Vec<Saved> {
+    let first = Entry { term: 1, content: .Nothing }
+    let without = Members { list: voters([1, 3, 4]), highest: 4 }
+    let began = Saved { state: State { term: 1, vote: .Some(1) }, entries: [first], ..founder(voters([1, 2, 3, 4])) }
+    let ahead = began.clone()
+    ahead.entries.push(Entry { term: 1, content: .Members(without) })
+    [ahead, began.clone(), began.clone(), began]
+}
+
+/// If server 2, elected by the other two, now takes out server 1, both have a group in which they can win
+/// on their own.
+fn rivals(hasty: bool) -> EveryOrder {
+    let before: Vec<Event> = [.Stand(1)]
+    for i in [1u64, 3, 4] { before.push(.Arrive(Message { from: 2, to: i, term: 2, body: .AskVote { last_index: 1, last_term: 1 } })) }
+    for i in [3u64, 4] { before.push(.Arrive(Message { from: i, to: 2, term: 2, body: .Vote(true) })) }
+    // Leaving this out as well takes a minute, and finds nothing more.
+    let news = Entry { term: 2, content: .Nothing }
+    before.push(.Arrive(Message { from: 2, to: 3, term: 2, body: .Append { prev_index: 1, prev_term: 1, entries: [news], committed: 0 } }))
+    EveryOrder { limits: Limits { terms: 3, stands: 2, changes: 1 }, start: siblings(), changes: [.Remove(1)], order: [2, 1], hasty, before }
+}
+
+test "no order of events loses or changes a committed entry: two leaders that change the group" {
+    assert explore(rivals(false)) is .Proved { .. }
+}
+
+test "a leader that changes the group too early is caught" {
+    assert explore(rivals(true)) is .Violated { .. }
 }

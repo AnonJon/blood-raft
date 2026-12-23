@@ -6,6 +6,8 @@ struct Flying { due: u64, m: Message }
 
 struct Group {
     trouble: Trouble,
+    /// How many servers began the group. Those after them were added.
+    founders: u64,
     nodes: Vec<Node>,
     disks: Vec<Saved>,
     up: Vec<bool>,
@@ -35,7 +37,7 @@ struct Made { count: u64 = 0, hash: u64 = 0 }
 fn Made.add(mut m: Made, text: str) { m = Made { count: m.count + 1, hash: std.hash.wyhash(text, m.hash) } }
 
 /// How much goes wrong. Things happen once in so many ticks, messages or saves.
-struct Trouble { crash: u64, back: u64, split: u64, lose: u64, delay: u64, slow_disk: u64, heartbeat: u64, batch: u64, snapshot: u64, padding: u64 }
+struct Trouble { crash: u64, back: u64, split: u64, lose: u64, delay: u64, slow_disk: u64, heartbeat: u64, batch: u64, snapshot: u64, padding: u64, change: u64 = 0 }
 
 /// Some trials are mostly calm, so that entries get committed, and others hardly let anything through.
 fn trouble(mut t: std.Tape) -> Trouble {
@@ -54,12 +56,13 @@ fn trouble(mut t: std.Tape) -> Trouble {
 }
 
 fn Group.config(g: Group, i: u64, seed: u64) -> Config {
-    Config { id: i + 1, voters: [v + 1 for v in 0..g.up.len()], seed, batch_bytes: g.trouble.batch, snapshot_bytes: g.trouble.snapshot, heartbeat_ticks: g.trouble.heartbeat }
+    Config { id: i + 1, members: if i < g.founders { voters([v + 1 for v in 0..g.founders]) } else { [] }, seed, batch_bytes: g.trouble.batch, snapshot_bytes: g.trouble.snapshot, heartbeat_ticks: g.trouble.heartbeat }
 }
 
 fn group(size: u64, seed: u64, trouble: Trouble) -> Group {
     let g = Group {
         trouble: trouble.clone(),
+        founders: size,
         nodes: [],
         disks: [Saved {} for _ in 0..size],
         made: [Made {} for _ in 0..size],
@@ -70,6 +73,24 @@ fn group(size: u64, seed: u64, trouble: Trouble) -> Group {
     }
     for i in 0..size { g.nodes.push(Node.build(g.config(i, seed), Saved {})) }
     g
+}
+
+/// Lets the server at `i`, if it leads, make some change to who is in the group.
+fn Group.change(mut g: Group, i: u64, mut t: std.Tape) {
+    let members = g.nodes[i].members()
+    if g.nodes[i].role() != Role.Leader || members.is_empty() { return }
+    let any = members[t.pick(members.len())].id
+    let new = g.nodes[i].group().highest + 1
+    let c: Change = match t.pick(5) { 0 => .Remove(any), 1 | 2 if new <= 10 => .Add { id: new, about: raw("$new") }, _ => .Promote(any) }
+    let adds = c is .Add { .. }
+    if (try { g.nodes[i].change(c)? }).is_err() || new <= g.nodes.len() || !adds { return }
+    g.disks.push(Saved {})
+    g.made.push(Made {})
+    g.up.push(true)
+    g.side.push(0)
+    g.deaf.push(false)
+    g.mute.push(false)
+    g.nodes.push(Node.build(g.config(new - 1, g.now), Saved {}))
 }
 
 /// Lets one tick pass. With `chaos`, anything that can go wrong may.
@@ -99,9 +120,10 @@ fn Group.step(mut g: Group, mut t: std.Tape, chaos: bool) {
         let ticks: u64 = if chaos { match t.pick(5) { 3 => 0, 4 => 2, _ => 1 } } else { 1 }
         for _ in 0..ticks { g.nodes[i].tick() }
         if t.pick(6) == 1 { g.propose(i) }
+        if chaos && bad.change > 0 && t.pick(bad.change) == 1 { g.change(i, mut t) }
         // A disk may be slow. Asking for messages meanwhile must do no harm.
         if g.nodes[i].to_save() is .Some(u) && !(chaos && t.pick(bad.slow_disk) == 1) {
-            store(mut g.disks[i], u)
+            if !store(mut g.disks[i], u) { g.wrong = "a change that can't be saved" }
             g.nodes[i].saved(u)
         }
         for m in g.nodes[i].take_messages() {
@@ -151,22 +173,29 @@ fn Group.propose(mut g: Group, i: u64) {
     let _ = try { g.nodes[i].propose(raw(text))? }
 }
 
+/// Notes that the server at `i` took this as committed at `place`.
+fn Group.take(mut g: Group, i: u64, place: Place, text: str) {
+    let k = g.made[i].count
+    let here = (place, text.clone())
+    g.made[i].add(text)
+    if k == g.agreed.len() { g.agreed.push(here) } else if g.agreed[k] != here { g.wrong = "two entries in one place" }
+}
+
 /// Checks what the server at `i` takes as committed against what the others took.
 fn Group.hand_out(mut g: Group, i: u64) {
     let new = g.nodes[i].take_committed()
     if new.is_empty() { return }
     for c in new {
         match c {
-            .Entry { place, data } => {
-                let k = g.made[i].count
-                let here = (place, std.text.from_utf8_lossy(data))
-                g.made[i].add(here.1)
-                if k == g.agreed.len() { g.agreed.push(here) } else if g.agreed[k] != here { g.wrong = "two entries in one place" }
-            },
-            .Snapshot { data, .. } => {
+            .Members { place, members } => g.take(i, place, "members ${who(members)}"),
+            .Entry { place, data } => g.take(i, place, std.text.from_utf8_lossy(data)),
+            .Snapshot { members, data, .. } => {
                 if g.made[i].count > 0 { g.caught_up += 1 }
                 g.made[i] = Made { count: std.bytes.load_u64_le(data, 0), hash: std.bytes.load_u64_le(data, 8) }
                 if data.len() != 16 + g.trouble.padding || g.made[i].count > g.agreed.len() { g.wrong = "a snapshot that isn't whole" }
+                let should = "members ${who(voters([v + 1 for v in 0..g.founders]))}"
+                for k in 0..std.num.min(g.made[i].count, g.agreed.len()) { if g.agreed[k].1.starts_with("members") { should = g.agreed[k].1 } }
+                if "members ${who(members)}" != should { g.wrong = "a snapshot with the wrong members" }
             },
         }
     }
@@ -178,7 +207,7 @@ fn Group.hand_out(mut g: Group, i: u64) {
 /// Stops a server. What it was saving may or may not have reached the disk.
 fn Group.crash(mut g: Group, i: u64, mut t: std.Tape) {
     g.up[i] = false
-    if g.nodes[i].to_save() is .Some(u) && t.pick(2) == 1 { store(mut g.disks[i], u) }
+    if g.nodes[i].to_save() is .Some(u) && t.pick(2) == 1 && !store(mut g.disks[i], u) { g.wrong = "a change that can't be saved" }
 }
 
 fn Group.restart(mut g: Group, i: u64) {
@@ -191,18 +220,20 @@ fn Group.restart(mut g: Group, i: u64) {
     }
 }
 
-/// The one leader that all servers agree on that are up and can talk, if there is one.
+/// The one leader that all servers in the group agree on that are up and can talk, if there is one.
 fn Group.leader(g: Group) -> Option<(u64, u64)> {
-    let found: Option<(u64, u64)> = .None
+    let found: Option<u64> = .None
     for i in 0..g.nodes.len() {
-        if !g.is_well(i) { continue }
-        let .Some(l) = g.nodes[i].leader() else { return .None }
-        let here = (g.nodes[i].term(), l)
-        if found is .Some(f) && f != here { return .None }
-        found = .Some(here)
+        if !g.is_well(i) || g.nodes[i].role() != Role.Leader { continue }
+        if found is .Some(f) && g.nodes[f].term() > g.nodes[i].term() { continue }
+        found = .Some(i)
     }
     let .Some(f) = found else { return .None }
-    if g.is_well(f.1 - 1) && g.nodes[f.1 - 1].role() == Role.Leader { found } else { .None }
+    let here = (g.nodes[f].term(), f + 1)
+    for m in g.nodes[f].members() {
+        if g.is_well(m.id - 1) && (g.nodes[m.id - 1].term(), g.nodes[m.id - 1].leader() ?? 0) != here { return .None }
+    }
+    .Some(here)
 }
 
 /// Puts a group through trouble, then lets it recover, and says what went wrong.
@@ -259,6 +290,40 @@ fn interruption(mut t: std.Tape) -> str {
     if g.wrong != "" { return g.wrong }
     if g.leader() != .Some(second) { return "those that came back forced an election" }
     ""
+}
+
+/// Adds and removes servers during trouble, then lets the group recover without some of them.
+fn coming_and_going(mut t: std.Tape) -> str {
+    let sizes: [u64; 4] = [3, 1, 2, 5]
+    let g = group(sizes[t.pick(4)], t.draw<u64>(), Trouble { change: 2 + t.pick(30), ..trouble(mut t) })
+    for _ in 0..600 { g.step(mut t, true) }
+    for i in 0..g.nodes.len() {
+        g.reconnect(i)
+        if !g.up[i] { g.restart(i) }
+    }
+    for _ in 0..300 { g.step(mut t, false) }
+    if g.wrong != "" { return g.wrong }
+    let .Some(first) = g.leader() else { return "no leader" }
+    // Whoever was taken out goes on running, and mustn't disturb the others.
+    let ids = [m.id for m in g.nodes[first.1 - 1].members() if m.votes]
+    let gone: u64 = t.pick((ids.len() + 1) / 2)
+    let from = t.pick(ids.len())
+    for k in 0..gone { g.disable(ids[(from + k) % ids.len()] - 1, t.pick(4)) }
+    for _ in 0..300 { g.step(mut t, false) }
+    let .Some(second) = g.leader() else { return "no leader while some are gone" }
+    let before = g.agreed.len()
+    for _ in 0..200 { g.step(mut t, false) }
+    if g.wrong != "" { return g.wrong }
+    if g.leader() != .Some(second) { return "the leader changed for no reason" }
+    if g.agreed.len() < before + 10 { return "nothing gets committed" }
+    for m in g.nodes[second.1 - 1].members() {
+        if g.is_well(m.id - 1) && g.made[m.id - 1].count + 10 < g.agreed.len() { return "a server lags behind" }
+    }
+    ""
+}
+
+test "servers come and go through random failures, and nothing committed is lost" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t => coming_and_going(mut t) == "" }
 }
 
 test "servers that are cut off, in one direction or both, are replaced if they lead, and disturb nobody when they're back" (seed: u64) {

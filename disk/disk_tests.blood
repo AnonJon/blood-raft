@@ -1,7 +1,7 @@
 namespace raft.disk
 
 fn raw(text: str) -> Vec<u8> { std.slice.to_vec<u8>(text) }
-fn e(term: u64, text: str) -> raft.Entry { raft.Entry { term, data: .Some(raw(text)) } }
+fn e(term: u64, text: str) -> raft.Entry { raft.Entry { term, content: .Data(raw(text)) } }
 fn more(term: u64, keep: u64, entries: Vec<raft.Entry>) -> raft.Unsaved {
     raft.Unsaved { state: raft.State { term, vote: .Some(2) }, snapshot: .None, keep, entries: entries.clone() }
 }
@@ -22,7 +22,7 @@ fn look(dir: str, id: u64) -> Result<raft.Saved, Error> needs { std.sys.Fs } {
 fn some_saves() -> Vec<raft.Unsaved> {
     [
         more(1, 0, []),
-        more(1, 0, [raft.Entry { term: 1, data: .None }, e(1, "a"), e(1, "")]),
+        more(1, 0, [raft.Entry { term: 1, content: .Nothing }, e(1, "a"), e(1, "")]),
         more(3, 1, [e(2, "b"), e(3, "c")]),
         snapshot(3, 2, "ab", [e(3, "c")]),
         more(4, 3, [e(4, "d")]),
@@ -139,18 +139,25 @@ test "a missing first save is noticed" {
 test "a last save that's cut short may hold a whole file, or what looks like more saves" {
     let (inner, _) = file_of(some_saves())
     let first = more(1, 0, [])
-    let big = more(1, 0, [raft.Entry { term: 1, data: .Some(inner) }, e(1, "end")])
+    let big = more(1, 0, [raft.Entry { term: 1, content: .Data(inner) }, e(1, "end")])
     let (file, _) = file_of([first.clone(), big])
     assert reads(file[..file.len() - 1], 1) == .Ok(after([first])?)
 }
 
-test "a file in another format is refused" {
+/// A file that starts with this, and is right otherwise.
+fn marked(magic: str) -> std.bytes.Bytes {
     let other = std.bytes.Bytes.new()
-    other.push_str("raftlog2")
+    other.push_str(magic)
     other.push_u64_le(1)
     other.push_u32_le(std.hash.crc32c(other))
     add(mut other, more(1, 0, []))
-    assert reads(other, 1).err() == .Some(Error.Damaged(0))
+    other
+}
+
+test "a file in another format is refused" {
+    assert reads(marked("raftlog3"), 1).err() == .Some(Error.Damaged(0))
+    assert reads(marked("raftlog1"), 1).err() == .Some(Error.Version)
+    assert reads(marked("raftlog2"), 1).is_ok()
 }
 
 test "a snapshot makes the file small again" {

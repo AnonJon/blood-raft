@@ -20,11 +20,7 @@ pub fn Message.to_bytes(m: Message) -> std.bytes.Bytes {
         .Append { prev_index, prev_term, entries, committed } => {
             out.push_byte(2)
             for n in [prev_index, prev_term, committed, entries.len()] { out.push_u64_le(n) }
-            for e in entries {
-                out.push_u64_le(e.term)
-                push_flag(mut out, e.data.is_some())
-                if e.data is .Some(data) { push_data(mut out, data) }
-            }
+            for e in entries { e.push_to(mut out) }
         },
         .Appended(upto) => {
             out.push_byte(3)
@@ -34,9 +30,10 @@ pub fn Message.to_bytes(m: Message) -> std.bytes.Bytes {
             out.push_byte(4)
             out.push_u64_le(try_index)
         },
-        .Snapshot { place, at, data, last } => {
+        .Snapshot { place, members, at, data, last } => {
             out.push_byte(5)
             for n in [place.index, place.term, at] { out.push_u64_le(n) }
+            members.push_to(mut out)
             push_data(mut out, data)
             push_flag(mut out, last)
         },
@@ -52,6 +49,7 @@ pub fn Message.to_bytes(m: Message) -> std.bytes.Bytes {
             out.push_u64_le(last_term)
         },
         .Willing => out.push_byte(9),
+        .Blank => out.push_byte(10),
     }
     out
 }
@@ -73,11 +71,7 @@ pub fn Message.from_bytes(bytes: [u8]) -> Message fails { std.Malformed } {
             let count = number(mut r)?
             let entries: Vec<Entry> = []
             // Not made room for ahead, since `count` may be anything.
-            for _ in 0..count {
-                let term = number(mut r)?
-                let data: Option<Vec<u8>> = if flag(mut r)? { .Some(take_data(mut r)?) } else { .None }
-                entries.push(Entry { term, data })
-            }
+            for _ in 0..count { entries.push(Entry.take_from(mut r)?) }
             .Append { prev_index, prev_term, entries, committed }
         },
         .Some(3) => .Appended(number(mut r)?),
@@ -85,17 +79,65 @@ pub fn Message.from_bytes(bytes: [u8]) -> Message fails { std.Malformed } {
         .Some(5) => {
             let place = Place { index: number(mut r)?, term: number(mut r)? }
             let at = number(mut r)?
+            let members = Members.take_from(mut r)?
             let data = take_data(mut r)?
-            .Snapshot { place, at, data, last: flag(mut r)? }
+            .Snapshot { place, members, at, data, last: flag(mut r)? }
         },
         .Some(6) => .Received { index: number(mut r)?, bytes: number(mut r)? },
         .Some(7) => .Outdated,
         .Some(8) => .AskFirst { last_index: number(mut r)?, last_term: number(mut r)? },
         .Some(9) => .Willing,
+        .Some(10) => .Blank,
         _ => fail std.Malformed { at: r.pos() },
     }
     if r.remaining() > 0 { fail std.Malformed { at: r.pos() } }
     Message { from, to, term, body }
+}
+
+/// Adds the entry to `out`, in a form that `take_from` reads.
+pub fn Entry.push_to(e: Entry, mut out: std.bytes.Bytes) {
+    out.push_u64_le(e.term)
+    match e.content {
+        .Nothing => out.push_byte(0),
+        .Data(data) => {
+            out.push_byte(1)
+            push_data(mut out, data)
+        },
+        .Members(m) => {
+            out.push_byte(2)
+            m.push_to(mut out)
+        },
+    }
+}
+
+pub fn Entry.take_from(mut r: std.bytes.Reader) -> Entry fails { std.Malformed } {
+    let term = number(mut r)?
+    let content: Content = match r.u8() {
+        .Some(0) => .Nothing,
+        .Some(1) => .Data(take_data(mut r)?),
+        .Some(2) => .Members(Members.take_from(mut r)?),
+        _ => fail std.Malformed { at: r.pos() },
+    }
+    Entry { term, content }
+}
+
+/// Adds the list to `out`, in a form that `take_from` reads.
+pub fn Members.push_to(m: Members, mut out: std.bytes.Bytes) {
+    out.push_u64_le(m.highest)
+    out.push_u64_le(m.list.len())
+    for x in m.list {
+        out.push_u64_le(x.id)
+        push_flag(mut out, x.votes)
+        push_data(mut out, x.about)
+    }
+}
+
+pub fn Members.take_from(mut r: std.bytes.Reader) -> Members fails { std.Malformed } {
+    let highest = number(mut r)?
+    let count = number(mut r)?
+    let list: Vec<Member> = []
+    for _ in 0..count { list.push(Member { id: number(mut r)?, votes: flag(mut r)?, about: take_data(mut r)? }) }
+    Members { list, highest }
 }
 
 priv fn push_flag(mut out: std.bytes.Bytes, on: bool) { out.push_byte(if on { 1 } else { 0 }) }

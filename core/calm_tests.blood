@@ -3,7 +3,7 @@ namespace raft
 
 fn first_ask() -> Body { .AskFirst { last_index: 0, last_term: 0 } }
 
-fn five(id: u64) -> Node { Node.build(Config { id, voters: [1, 2, 3, 4, 5] }, Saved {}) }
+fn five(id: u64) -> Node { Node.build(Config { id, members: voters([1, 2, 3, 4, 5]) }, Saved {}) }
 
 test "a server asks first, and stands only once more than half would vote for it" {
     let n = five(1)
@@ -72,7 +72,7 @@ test "a server isn't willing while it hears from a leader" {
 }
 
 test "being willing promises nothing, and needs complete entries" {
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3] }, Saved { state: State { term: 3, vote: .Some(2) }, entries: [e(1, "a"), e(2, "b")] })
+    let n = Node.build(Config { id: 1, members: voters([1, 2, 3]) }, Saved { state: State { term: 3, vote: .Some(2) }, entries: [e(1, "a"), e(2, "b")] })
     let before = n.clone()
     for (index, term) in [(2u64, 2u64), (1, 3), (1, 2), (9, 1)] {
         n.receive(Message { from: 3, to: 1, term: 3, body: .AskFirst { last_index: index, last_term: term } })
@@ -82,7 +82,7 @@ test "being willing promises nothing, and needs complete entries" {
 }
 
 test "a server that asks hears of a later term, and tells of its own" {
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3] }, Saved { state: State { term: 5 } })
+    let n = Node.build(Config { id: 1, members: voters([1, 2, 3]) }, Saved { state: State { term: 5 } })
     n.receive(Message { from: 2, to: 1, term: 4, body: first_ask() })
     let sent = flush(mut n)
     assert bodies(sent) == [(2, Body.Vote(false))] && sent[0].term == 5
@@ -124,7 +124,7 @@ test "a leader stays as long as more than half are there, itself included" {
     let n = leader(1, [])
     for _ in 0..50 { n.tick(); answer(mut n, 3, .Appended(1)) }
     assert n.role() == Role.Leader
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4] }, Saved {})
+    let n = Node.build(Config { id: 1, members: voters([1, 2, 3, 4]) }, Saved {})
     lead(mut n)
     let _ = flush(mut n)
     answer(mut n, 3, .Vote(true))

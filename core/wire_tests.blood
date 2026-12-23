@@ -2,26 +2,31 @@ namespace raft
 
 fn random_data(mut t: std.Tape) -> Vec<u8> { [t.pick(256).to_u8() for _ in 0..t.pick(5)] }
 
+fn random_members(mut t: std.Tape) -> Members {
+    Members { list: [Member { id: t.draw<u64>(), votes: t.pick(2) == 1, about: random_data(mut t) } for _ in 0..t.pick(4)], highest: t.pick(9) }
+}
+
 fn random_body(mut t: std.Tape) -> Body {
     let (a, b, c) = (t.draw<u64>(), t.pick(9), t.pick(300))
-    match t.pick(10) {
+    match t.pick(11) {
         0 => .AskVote { last_index: a, last_term: b },
         1 => .Vote(b > 4),
         2 => {
             let entries: Vec<Entry> = []
             for _ in 0..t.pick(4) {
-                let data: Option<Vec<u8>> = if t.pick(3) == 0 { .None } else { .Some(random_data(mut t)) }
-                entries.push(Entry { term: t.pick(9), data })
+                let content: Content = match t.pick(3) { 0 => .Nothing, 1 => .Data(random_data(mut t)), _ => .Members(random_members(mut t)) }
+                entries.push(Entry { term: t.pick(9), content })
             }
             .Append { prev_index: a, prev_term: b, entries, committed: c }
         },
         3 => .Appended(a),
         4 => .Missing(a),
-        5 => .Snapshot { place: Place { index: a, term: b }, at: c, data: random_data(mut t), last: b > 4 },
+        5 => .Snapshot { place: Place { index: a, term: b }, members: random_members(mut t), at: c, data: random_data(mut t), last: b > 4 },
         6 => .Received { index: a, bytes: c },
         7 => .Outdated,
         8 => .AskFirst { last_index: a, last_term: b },
-        _ => .Willing,
+        9 => .Willing,
+        _ => .Blank,
     }
 }
 

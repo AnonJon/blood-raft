@@ -7,8 +7,10 @@ The group elects a leader. You propose entries to it, and it copies them to the 
 committed once more than half of the servers have it on disk. From then on it isn't lost, and every
 server gets the same entries in the same order.
 
+Servers can be added and removed while the group runs.
+
 **This is unfinished, so don't trust it with data you need.** So far only the demo below has been built
-on it, and the servers in a group can't be changed while it runs.
+on it, and the demo can't add or remove servers yet.
 
 There are two packages, and the demo:
 
@@ -86,8 +88,11 @@ Each server opens its folder and runs a `Node`:
 ```blood
 let (disk, saved) = raft.disk.Disk.open("data", 1)?
 defer raft.disk.Disk.close(move disk)
-let node = raft.Node.new(raft.Config { id: 1, voters: [1, 2, 3] }, move saved)?
+let node = raft.Node.new(raft.Config { id: 1, members: raft.voters([1, 2, 3]) }, move saved)?
 ```
+
+Give all servers that begin a group the same `members`. That's only used the first time: from then on,
+who is in the group is on disk.
 
 Tick it at a steady pace, hand it the messages that arrive, propose entries to it if it leads, and then
 do what it asks:
@@ -103,6 +108,7 @@ fn act(mut node: raft.Node, mut disk: raft.disk.Disk) needs { std.sys.Fs } fails
     for c in node.take_committed() {
         match c {
             .Entry { data, .. } => apply(data),
+            .Members { members, .. } => connect_to(members),
             .Snapshot { data, .. } => start_over(data),
         }
     }
@@ -110,7 +116,7 @@ fn act(mut node: raft.Node, mut disk: raft.disk.Disk) needs { std.sys.Fs } fails
 }
 ```
 
-`send`, `apply`, `start_over` and `everything` are yours to write.
+`send`, `apply`, `connect_to`, `start_over` and `everything` are yours to write.
 
 `Message.to_bytes` and `Message.from_bytes` turn messages into bytes for the network and back.
 
@@ -127,15 +133,46 @@ A snapshot keeps the list from growing forever. It's whatever you need to rebuil
 entries so far, as bytes, and it takes their place. You get it back after a restart. A server that was
 away for too long gets another server's, and then has to throw away what it had.
 
-`node.role()`, `node.term()` and `node.leader()` say how things stand.
+`node.role()`, `node.term()`, `node.leader()` and `node.members()` say how things stand.
+
+## Adding and removing servers
+
+The leader changes who is in the group, one server at a time:
+
+```blood
+let place = node.change(.Add { id: 4, about: move address })?
+```
+
+1. **Start the new server** with an empty folder and `members: []`. It waits until it's told who is in the
+   group.
+2. **`Add` it.** It gets a copy of everything, but no vote yet, so it can't hold up the others. `about` is
+   for what they need to know to reach it, such as its address. They get it back in `members()`.
+3. **`Promote` it** once it has caught up. Until then, that fails with `Behind`, so just try again.
+
+`Remove` takes a server out. Stop it once that's committed. If it was the leader, the others then elect a
+new one, which takes about as long as after a crash.
+
+A change is committed when `take_committed` returns `Members` with the same `place`, and can be lost until
+then, just like an entry. It's refused with
+
+- `TooEarly` while another change is under way, or right after an election. Try again soon.
+- `TooFew` if too few of the servers that would then have a vote are answering, since the group would be
+  stuck.
+- `Used` if the group ever had a server with this id, or a higher one. That's also so for a server that
+  lost its disk: remove it, and add it again under a new id.
+
+To replace a server, add the new one before you remove the old one.
 
 ## What to know
 
 - **Save before you send.** The node holds its messages back until you call `saved`. If you call it
   before the data is safely on disk, a crash can lose committed entries.
-- **A server that lost its disk must not come back under the same id.** It could vote twice,
-  or help elect a leader that's missing entries. A folder that isn't there looks like a new server, so
-  make sure that the disk is mounted.
+- **A server that lost its disk must not come back under the same id.** Remove it, and add it with a new
+  one. Otherwise it could vote twice, or help elect a leader that's missing entries. A folder that isn't
+  there looks like a new server, so make sure that the disk is mounted.
+- **An even number of servers is no safer than one less.** Four still need three, so only one may fail, as
+  with three. While you replace a server that's fine, but don't stay there for long.
+- **`Version` means that the folder is from version 0.1.** This one can't read it.
 - **If a save fails, stop that server.** It isn't known what's on disk then. Open the folder again to
   find out.
 - **`Damaged` means that the disk changed something after it was saved.** The server won't start, since
@@ -155,14 +192,17 @@ away for too long gets another server's, and then has to throw away what it had.
 
 ## How it's tested
 
-- **Every order of events, on the real code.** Three servers go through every order in which messages
-  can arrive, late, repeatedly or never, and in which servers can save, crash, restart and make
-  snapshots. No committed entry is lost or changed, and no term gets two leaders. This only works for
-  small cases, such as two elections with a crash. It proves nothing about longer runs or larger groups.
-- **Random failures.** Groups of two to seven servers go through crashes, splits, slow disks, uneven
-  clocks, and lost, late and repeated messages, while entries are proposed. Nothing committed is lost or
-  changed, and once the trouble stops, the group commits entries again. That's also so when fewer than
-  half stay down or cut off, even if they can still send but not hear, or the other way round.
+- **Every order of events, on the real code.** Three servers go through every order in which messages can
+  arrive, late, repeatedly or never, and in which servers can save, crash, restart and make snapshots. No
+  committed entry is lost or changed, and no term gets two leaders. That's also so while servers are
+  added, given a vote or removed, and for [a flaw that Raft's own description
+  had](https://groups.google.com/g/raft-dev/c/t4xj6dJTP6E) there. This only works for small cases, such
+  as two elections with a crash. It proves nothing about longer runs or larger groups.
+- **Random failures.** Groups of one to ten servers go through crashes, splits, slow disks, uneven
+  clocks, and lost, late and repeated messages, while entries are proposed and servers come and go.
+  Nothing committed is lost or changed, and once the trouble stops, the group commits entries again.
+  That's also so when fewer than half stay down or cut off, even if they can still send but not hear, or
+  the other way round.
 - **Power cuts at every step.** On Blood's simulated disk, which can lose or tear whatever wasn't
   flushed, the power goes or the program stops at every single change to the disk. Whole groups also
   run on such disks, with cuts in the middle of saves and disks that fail.
@@ -171,7 +211,7 @@ away for too long gets another server's, and then has to throw away what it had.
   looks for an order in which one correct store could have given all the answers.
 - **Real programs.** `demo/kill_test.py` starts three servers, kills or freezes them at random while
   clients use them, and checks the answers in the same way.
-- **Planted bugs.** 223 bugs were put in on purpose, one at a time. The tests catch each of them.
+- **Planted bugs.** 292 bugs were put in on purpose, one at a time. The tests catch each of them.
 
 ```sh
 blood test --release

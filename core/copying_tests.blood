@@ -2,12 +2,12 @@
 namespace raft
 
 fn raw(text: str) -> Vec<u8> { std.slice.to_vec<u8>(text) }
-fn e(term: u64, text: str) -> Entry { Entry { term, data: .Some(raw(text)) } }
+fn e(term: u64, text: str) -> Entry { Entry { term, content: .Data(raw(text)) } }
 /// What a new leader adds.
-fn first(term: u64) -> Entry { Entry { term, data: .None } }
+fn first(term: u64) -> Entry { Entry { term, content: .Nothing } }
 
 fn server(id: u64, term: u64, log: Vec<Entry>) -> Node {
-    Node.build(Config { id, voters: [1, 2, 3] }, Saved { state: State { term }, entries: log.clone() })
+    Node.build(Config { id, members: voters([1, 2, 3]) }, Saved { state: State { term }, entries: log.clone() })
 }
 
 fn append(term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, committed: u64) -> Message {
@@ -26,8 +26,15 @@ fn answer(mut n: Node, from: u64, body: Body) { n.receive(Message { from, to: n.
 
 /// The text of a committed entry, or of a snapshot in brackets.
 fn said(c: Committed) -> str {
-    match c { .Entry { data, .. } => std.text.from_utf8_lossy(data), .Snapshot { data, .. } => "[${std.text.from_utf8_lossy(data)}]" }
+    match c {
+        .Entry { data, .. } => std.text.from_utf8_lossy(data),
+        .Members { members, .. } => who(members),
+        .Snapshot { data, .. } => "[${std.text.from_utf8_lossy(data)}]",
+    }
 }
+
+/// The ids of these servers, and a star after those without a vote.
+fn who(members: Vec<Member>) -> str { std.text.join(["${m.id}${if m.votes { "" } else { "*" }}" for m in members], " ") }
 
 fn texts(mut n: Node) -> Vec<str> { [said(c) for c in n.take_committed()] }
 
@@ -75,7 +82,7 @@ test "an entry is committed once more than half have it on disk, the leader's ow
 }
 
 test "in a group of five, it takes three" {
-    let n = Node.build(Config { id: 1, voters: [5, 4, 3, 2, 1] }, Saved {})
+    let n = Node.build(Config { id: 1, members: voters([5, 4, 3, 2, 1]) }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     for from in 2..4 { answer(mut n, from, .Vote(true)) }
@@ -88,7 +95,7 @@ test "in a group of five, it takes three" {
 }
 
 test "a server on its own commits what it saves" {
-    let n = Node.build(Config { id: 1, voters: [1] }, Saved {})
+    let n = Node.build(Config { id: 1, members: voters([1]) }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     let _ = n.propose(raw("a"))?
@@ -120,7 +127,7 @@ test "proposals that are made together go in one message" {
 }
 
 test "a message holds up to `batch_bytes`, or one entry that's larger" {
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3], batch_bytes: 52 }, Saved {})
+    let n = Node.build(Config { id: 1, members: voters([1, 2, 3]), batch_bytes: 52 }, Saved {})
     lead(mut n)
     for text in ["aa", "bb", "a text that is too long to share a message with anything else", "dd"] { let _ = n.propose(raw(text))? }
     let sizes: Vec<u64> = []
@@ -261,7 +268,7 @@ test "a save that's been overtaken only counts for what's still the same" {
 }
 
 fn refusal(term: u64, log: Vec<Entry>) -> Option<BadConfig> {
-    (try { Node.new(Config { id: 1, voters: [1] }, Saved { state: State { term }, entries: log.clone() })? }).err()
+    (try { Node.new(Config { id: 1, members: voters([1]) }, Saved { state: State { term }, entries: log.clone() })? }).err()
 }
 
 test "entries that can't belong with the state are refused" {
@@ -272,7 +279,7 @@ test "entries that can't belong with the state are refused" {
 }
 
 test "half of a group isn't enough to commit" {
-    let n = Node.build(Config { id: 1, voters: [1, 2, 3, 4] }, Saved {})
+    let n = Node.build(Config { id: 1, members: voters([1, 2, 3, 4]) }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     for from in 2..4 { answer(mut n, from, .Vote(true)) }
@@ -293,7 +300,7 @@ test "what's committed stays so when a slower server answers" {
 }
 
 test "an entry that was proposed during a save isn't part of it" {
-    let n = Node.build(Config { id: 1, voters: [1] }, Saved {})
+    let n = Node.build(Config { id: 1, members: voters([1]) }, Saved {})
     let _ = wait_out(mut n)
     let _ = flush(mut n)
     let _ = n.propose(raw("a"))?

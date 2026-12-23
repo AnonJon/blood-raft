@@ -14,6 +14,8 @@ pub enum Error {
     /// The file isn't what was written to it: from byte `at` on, it can't be read, and that isn't
     /// because of a crash. Don't start this server with it, since committed entries may be missing.
     Damaged { at: u64 },
+    /// The folder was made by an earlier version of this package, which kept things in another way.
+    Version,
     /// An earlier save failed, so it isn't known what's on disk. Close this and open it again.
     Unsure,
     /// The system couldn't do it.
@@ -32,7 +34,8 @@ pub linear struct Disk {
 }
 
 /// What a file starts with: this, the server's id, and a checksum of both.
-priv const MAGIC: [u8; 8] = b"raftlog1"
+priv const MAGIC: [u8; 8] = b"raftlog2"
+priv const OLD: [u8; 8] = b"raftlog1"
 priv const START: u64 = 20
 
 /// Opens the folder `dir` for server `id`, and reads what's in it. If there's nothing yet, or no
@@ -165,17 +168,11 @@ priv fn add_at(mut out: std.bytes.Bytes, at: u64, u: raft.Unsaved) {
     out.push_byte(if u.snapshot.is_some() { 1 } else { 0 })
     if u.snapshot is .Some(s) {
         out.push_u64_le(s.place.term)
+        s.members.push_to(mut out)
         out.push_u64_le(s.data.len())
         out.push_bytes(s.data)
     }
-    for e in u.entries {
-        out.push_u64_le(e.term)
-        out.push_byte(if e.data.is_some() { 1 } else { 0 })
-        if e.data is .Some(data) {
-            out.push_u64_le(data.len())
-            out.push_bytes(data)
-        }
-    }
+    for e in u.entries { e.push_to(mut out) }
     let len = out.len() - from - HEAD
     out.put_u64_le(from, len)
     out.put_u32_le(from + 8, checksum(at, out.view_range(from + HEAD, out.len())))
@@ -201,6 +198,7 @@ priv fn record(file: [u8], at: u64) -> Option<[u8]> {
 
 /// All that a file holds.
 priv fn read(file: [u8], id: u64) -> raft.Saved fails { Error } {
+    if file.len >= 8 && file[..8] == OLD[..] { fail .Version }
     if file.len < START || file[..8] != MAGIC[..] || std.hash.crc32c(file[..16]) != std.bytes.load_u32_le(file, 16) { fail .Damaged(0) }
     let owner = std.bytes.load_u64_le(file, 8)
     if owner != id { fail .Other(owner) }
@@ -228,14 +226,11 @@ priv fn parse(content: [u8]) -> raft.Unsaved fails { std.Malformed } {
     let snapshot: Option<raft.Snapshot> = .None
     if flag(mut r)? {
         let place = raft.Place { index: keep, term: number(mut r)? }
-        snapshot = .Some(raft.Snapshot { place, data: bytes(mut r)? })
+        let members = raft.Members.take_from(mut r)?
+        snapshot = .Some(raft.Snapshot { place, members, data: bytes(mut r)? })
     }
     let entries: Vec<raft.Entry> = []
-    while r.remaining() > 0 {
-        let term = number(mut r)?
-        let data: Option<Vec<u8>> = if flag(mut r)? { .Some(bytes(mut r)?) } else { .None }
-        entries.push(raft.Entry { term, data })
-    }
+    while r.remaining() > 0 { entries.push(raft.Entry.take_from(mut r)?) }
     raft.Unsaved { state: raft.State { term, vote: if voted { .Some(vote) } else { .None } }, snapshot, keep, entries }
 }
 

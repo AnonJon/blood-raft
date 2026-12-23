@@ -112,6 +112,7 @@ fn serve(id: u64, a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Io
 
 fn explain(e: Error, dir: str) -> str {
     match e {
+        .Disk(.Version) => "$dir was made by an earlier version of this program, so it needs a new folder",
         .Disk(.InUse) => "another server is using $dir",
         .Disk(.Other(id)) => "$dir belongs to server $id",
         .Disk(.Damaged(at)) => "$dir/raft.log is damaged at byte $at",

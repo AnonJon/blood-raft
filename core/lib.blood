@@ -12,6 +12,9 @@
 /// 3. sends what `take_messages` returns;
 /// 4. acts on what `take_committed` returns;
 /// 5. when `wants_snapshot` says so, replaces old entries with a `snapshot` of what it made from them.
+///
+/// Servers can be added and removed with `change`, while the group goes on working. Who is in it is in
+/// the entries themselves, so that a server always knows it as well as it knows them.
 namespace raft
 
 /// What a server has to remember through a crash, besides its entries. A server that forgets it can
@@ -27,8 +30,59 @@ pub struct State {
 pub struct Entry {
     /// The term of the leader it was proposed to.
     pub term: u64,
-    /// `None` for the entry that every new leader adds.
-    pub data: Option<Vec<u8>>,
+    pub content: Content,
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub enum Content {
+    /// What every new leader adds.
+    Nothing,
+    /// What was given to `propose`.
+    Data { data: Vec<u8> },
+    /// Who is in the group from this entry on.
+    Members { members: Members },
+}
+
+/// A server in the group.
+@derive(Eq, Ord, Hash, Show)
+pub struct Member {
+    pub id: u64,
+    /// Whether it counts when it takes more than half. A server without a vote just gets all entries.
+    pub votes: bool = true,
+    /// What else the others need to know, such as its address. This package doesn't look at it.
+    pub about: Vec<u8> = [],
+}
+
+/// Members that have a vote, and that nothing else needs to be known about.
+pub fn voters(ids: Vec<u64>) -> Vec<Member> { [Member { id } for id in ids] }
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Members {
+    pub list: Vec<Member> = [],
+    /// The highest id that was ever in the list. New ones must be higher, so that none is used again: a
+    /// server that starts over under its old id could vote twice.
+    pub highest: u64 = 0,
+}
+
+fn Members.of(list: Vec<Member>) -> Members {
+    let highest: u64 = 0
+    for m in list { highest = std.num.max(highest, m.id) }
+    Members { list: list.clone(), highest }
+}
+
+/// Where the server `id` is in the list.
+fn Members.place(m: Members, id: u64) -> Option<u64> { m.list.find_index { x => x.id == id } }
+
+fn Members.has_vote(m: Members, id: u64) -> bool { m.list.any { x => x.id == id && x.votes } }
+
+/// Whether `ids` has more than half of those with a vote in it.
+fn Members.is_most(m: Members, ids: Vec<u64>) -> bool {
+    let (all, there): (u64, u64) = (0, 0)
+    for x in m.list { if x.votes {
+        all += 1
+        if ids.contains(x.id) { there += 1 }
+    } }
+    there * 2 > all
 }
 
 /// Where an entry is in the list, counted from 1. If a different term is committed at `index`, the
@@ -36,9 +90,15 @@ pub struct Entry {
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct Place { pub index: u64 = 0, pub term: u64 = 0 }
 
-/// Stands in for every entry up to and including the one at `place`.
+/// Stands in for every entry up to and including the one at `place`. The one at index 0 only says who
+/// began the group.
 @derive(Eq, Hash, Show)
-pub struct Snapshot { pub place: Place = Place {}, pub data: Vec<u8> = [] }
+pub struct Snapshot {
+    pub place: Place = Place {},
+    /// Who is in the group at that point.
+    pub members: Members = Members {},
+    pub data: Vec<u8> = [],
+}
 
 /// All that a server has on disk. One that never ran has `Saved {}`.
 @derive(Eq, Hash, Show)
@@ -81,20 +141,55 @@ pub fn Saved.apply(mut s: Saved, u: Unsaved) fails { std.Malformed } {
 pub enum Committed {
     /// Every server has this entry at this place, or will get it.
     Entry { place: Place, data: Vec<u8> },
+    /// This is now who is in the group, because of `change`.
+    Members { place: Place, members: Vec<Member> },
     /// Start over from this: throw away what was made from all entries so far. It comes first after a
     /// restart, and when this server was so far behind that the entries it missed are gone.
-    Snapshot { place: Place, data: Vec<u8> },
+    Snapshot { place: Place, members: Vec<Member>, data: Vec<u8> },
 }
 
 /// Only the leader takes proposals.
 @derive(Copy, Eq, Show)
 pub struct NotLeader { pub leader: Option<u64> }
 
+/// A change to who is in the group. A server is added in two steps, so that it doesn't count before it
+/// can help.
+@derive(Eq, Hash, Show)
+pub enum Change {
+    /// Adds a server without a vote, which then gets a copy of everything. It has to be a new one, with an
+    /// id that's higher than any the group ever had.
+    Add { id: u64, about: Vec<u8> },
+    /// Gives it a vote, once it has caught up.
+    Promote { id: u64 },
+    /// Takes a server out. If that's the leader, it goes on until this is committed, and then the others
+    /// elect a new one.
+    Remove { id: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum CantChange {
+    NotLeader { leader: Option<u64> },
+    /// The last change isn't committed yet, or this leader has only just been elected. Try again soon.
+    TooEarly,
+    /// The id was used before, or one that's higher.
+    Used,
+    /// The server is in the group already or, for `Promote`, has a vote already.
+    Already,
+    NotAMember,
+    /// The server is still missing too many entries, or doesn't answer.
+    Behind,
+    /// Too few of those that would have a vote are answering, so the group could get stuck.
+    TooFew,
+}
+
 pub struct Config {
     /// This server.
     pub id: u64,
-    /// Every server in the group, this one included. All of them must be given the same ones.
-    pub voters: Vec<u64>,
+    /// The servers that begin the group, this one included. All of them must be given the same ones. A
+    /// server that will be added to a group that's already there gets none.
+    ///
+    /// This only matters until something is on disk. From then on, that says who is in the group.
+    pub members: Vec<Member>,
     /// How many ticks a server waits without hearing from a leader before it tries to become one. The
     /// real wait is random, from this up to twice as long, so that servers seldom stand together. It
     /// should be many times what a message takes to arrive.
@@ -113,9 +208,9 @@ pub struct Config {
 
 @derive(Copy, Eq, Show)
 pub enum BadConfig {
-    /// `voters` doesn't have this server in it.
+    /// `members` doesn't have this server in it with a vote.
     NotAVoter,
-    /// `voters` has a server twice.
+    /// `members` has a server twice.
     Repeated { id: u64 },
     /// `heartbeat_ticks` is 0, or isn't less than `election_ticks`.
     Ticks,
@@ -146,8 +241,10 @@ pub enum Body {
     Appended { upto: u64 },
     /// The sender doesn't have the entry at `prev_index`. It may have the ones up to `try_index`.
     Missing { try_index: u64 },
+    /// The sender is new, and doesn't even know who is in the group.
+    Blank,
     /// Says that `from` leads, and gives the part of its snapshot that starts at byte `at`.
-    Snapshot { place: Place, at: u64, data: Vec<u8>, last: bool },
+    Snapshot { place: Place, members: Members, at: u64, data: Vec<u8>, last: bool },
     /// The sender has this many bytes of the snapshot for `index`, and needs the rest.
     Received { index: u64, bytes: u64 },
     /// Tells a server that still thinks it leads that the others have moved on.
@@ -155,9 +252,10 @@ pub enum Body {
 }
 
 /// What a leader knows about another server.
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 priv struct Peer {
-    /// The first entry to send it.
+    priv id: u64,
+    /// The first entry to send it, or 0 if it needs to be told who is in the group.
     priv next: u64,
     /// It has the leader's entries on disk, up to this one.
     priv matched: u64 = 0,
@@ -166,18 +264,28 @@ priv struct Peer {
     /// How many bytes it has of the snapshot for `part_of`.
     priv received: u64 = 0,
     priv part_of: u64 = 0,
-    /// Ticks since it last answered.
+    /// Ticks since it last answered, or since this server leads.
     priv quiet: u64 = 0,
+    /// Whether it ever answered this leader.
+    priv answered: bool = false,
+    /// The index of the entry that takes it out of the group, or 0. It's told about that, and then no more.
+    priv leaves: u64 = 0,
     /// Whether an answer is due. Until then it gets only heartbeats, which also make up for loss.
     priv waiting: bool = false,
     priv heartbeat: bool = true,
 }
 
+/// Who is in the group from the entry at `from` on.
+@derive(Eq, Hash)
+priv struct Since { priv from: u64, priv members: Members }
+
 /// One server's part in the group.
 @derive(Eq, Hash)
 pub struct Node {
     priv id: u64,
-    priv voters: Vec<u64>,
+    /// Who was in the group at `start`, and every change in the entries after it. The last one is what
+    /// counts, even while it isn't committed.
+    priv groups: Vec<Since>,
     priv election_ticks: u64,
     priv heartbeat_ticks: u64,
     priv batch_bytes: u64,
@@ -203,13 +311,13 @@ pub struct Node {
     priv taken: u64 = 0,
     /// How many bytes of entries that was, since the snapshot.
     priv taken_bytes: u64 = 0,
-    /// In the order of `voters`, for a leader. It has a place for itself, which isn't used.
+    /// The other servers, for a leader.
     priv peers: Vec<Peer> = [],
     priv leader: Option<u64> = .None,
     /// Whether this server is finding out if it could win an election.
     priv asking: bool = false,
-    /// Which of `voters` have voted for this server in this term or, while `asking`, would do so.
-    priv votes: Vec<bool>,
+    /// Who voted for this server in this term or, while `asking`, would do so.
+    priv votes: Vec<u64> = [],
     /// Ticks since the leader was heard from or, for the leader, since the last heartbeat.
     priv elapsed: u64 = 0,
     /// How many of those a follower or candidate waits.
@@ -223,31 +331,37 @@ pub struct Node {
 /// caller can rebuild what it made from them. A server that has lost its disk must not come back under
 /// the same id.
 pub fn Node.new(config: Config, move saved: Saved) -> Node fails { BadConfig } {
-    if !config.voters.contains(config.id) { fail .NotAVoter }
-    for i in 0..config.voters.len() {
-        if place_of(config.voters, config.voters[i]) != .Some(i) { fail .Repeated(config.voters[i]) }
+    let group = Members.of(config.members)
+    if !group.list.is_empty() && !group.has_vote(config.id) { fail .NotAVoter }
+    for i in 0..group.list.len() {
+        if group.place(group.list[i].id) != .Some(i) { fail .Repeated(group.list[i].id) }
     }
     if config.heartbeat_ticks == 0 || config.heartbeat_ticks >= config.election_ticks { fail .Ticks }
     let term: u64 = 1
     if saved.snapshot is .Some(s) {
-        if s.place.index == 0 || s.place.term == 0 { fail .Entries }
-        term = s.place.term
+        if (s.place.index == 0) != (s.place.term == 0) || s.members.list.is_empty() { fail .Entries }
+        term = std.num.max(s.place.term, 1)
     }
     for e in saved.entries {
         if e.term < term { fail .Entries }
         term = e.term
     }
     if term > std.num.max(saved.state.term, 1) { fail .Entries }
-    Node.build(config, move saved)
+    let first_time = saved.snapshot.is_none() && !group.list.is_empty()
+    let n = Node.build(config, move saved)
+    // Who began the group has to be on disk before anything is sent. By the next start, the caller may
+    // have another idea of it.
+    if first_time { n.snapshot_saved = false }
+    n
 }
 
 /// [[Node.new]], for arguments that are known to be good.
 fn Node.build(config: Config, move saved: Saved) -> Node {
-    let snapshot = saved.snapshot ?? Snapshot {}
+    let snapshot = saved.snapshot ?? Snapshot { members: Members.of(config.members) }
     let start = snapshot.place
     let n = Node {
         id: config.id,
-        voters: config.voters.clone(),
+        groups: [Since { from: start.index, members: snapshot.members.clone() }],
         election_ticks: config.election_ticks,
         heartbeat_ticks: config.heartbeat_ticks,
         batch_bytes: config.batch_bytes,
@@ -258,10 +372,10 @@ fn Node.build(config: Config, move saved: Saved) -> Node {
         snapshot,
         start,
         log_saved: start.index + saved.entries.len(),
-        log: saved.entries.clone(),
+        log: [],
         committed: start.index,
-        votes: [false for _ in config.voters],
     }
+    for e in saved.entries { n.push(e.clone()) }
     n.wait_again()
     n
 }
@@ -271,12 +385,13 @@ pub fn Node.tick(mut n: Node) {
     n.elapsed += 1
     if n.role == Role.Leader {
         for p in mut n.peers { p.quiet += 1 }
+        n.let_go()
         if n.elapsed >= n.heartbeat_ticks {
             n.elapsed = 0
             for p in mut n.peers { p.heartbeat = true }
         }
         // It may still be heard, which keeps the others from electing one that can do more.
-        if !n.is_answered() { n.step_down() }
+        if !n.group().is_most(n.reachable(false)) { n.step_down() }
     } else if n.elapsed >= n.timeout {
         n.ask_first()
     }
@@ -286,14 +401,97 @@ pub fn Node.tick(mut n: Node) {
 /// same place; until then it can still be lost.
 pub fn Node.propose(mut n: Node, move data: Vec<u8>) -> Place fails { NotLeader } {
     if n.role != Role.Leader { fail NotLeader { leader: n.leader } }
-    n.log.push(Entry { term: n.now.term, data: .Some(data) })
+    n.push(Entry { term: n.now.term, content: .Data(data) })
     Place { index: n.last(), term: n.now.term }
+}
+
+/// Changes who is in the group, if this server leads. Like an entry, it counts only once it comes out of
+/// `take_committed` with the same place; until then it can still be lost.
+///
+/// Only one change can be under way at a time.
+pub fn Node.change(mut n: Node, c: Change) -> Place fails { CantChange } {
+    if n.role != Role.Leader { fail .NotLeader(n.leader) }
+    // More than half before a change and more than half after it always have a server in common. That
+    // isn't so for two changes at once, such as one by an earlier leader that this one hasn't heard of.
+    // Once an entry of this term is committed, such a one can't be anymore.
+    if !n.is_settled() { fail .TooEarly }
+    let new = n.group().to_owned()
+    match c {
+        .Add { id, about } => {
+            if new.place(id).is_some() { fail .Already }
+            if id <= new.highest { fail .Used }
+            new.list.push(Member { id, votes: false, about: about.clone() })
+            new.highest = id
+        },
+        .Promote(id) => {
+            let .Some(i) = new.place(id) else { fail .NotAMember }
+            if new.list[i].votes { fail .Already }
+            if !n.is_close(id) { fail .Behind }
+            new.list[i].votes = true
+        },
+        .Remove(id) => {
+            if new.place(id).is_none() { fail .NotAMember }
+            new.list = [m.clone() for m in new.list if m.id != id]
+        },
+    }
+    // From here on, it takes more than half of the new ones to commit anything, this included.
+    if !new.is_most(n.reachable(true)) { fail .TooFew }
+    n.adopt(new)
+}
+
+/// Whether no change is under way, and none can be that this leader doesn't know of.
+priv fn Node.is_settled(n: Node) -> bool {
+    n.groups[n.groups.len() - 1].from <= n.committed && n.term_at(n.committed) == n.now.term
+}
+
+/// Makes `members` the group from the next entry on, without asking whether that's safe.
+fn Node.adopt(mut n: Node, move members: Members) -> Place {
+    for m in members.list {
+        if m.id != n.id && n.peer(m.id).is_none() { n.peers.push(Peer { id: m.id, next: n.last() + 1 }) }
+    }
+    n.push(Entry { term: n.now.term, content: .Members(members) })
+    let last = n.last()
+    for i in 0..n.peers.len() {
+        if n.peers[i].leaves == 0 && n.group().place(n.peers[i].id).is_none() { n.peers[i].leaves = last }
+    }
+    Place { index: n.last(), term: n.now.term }
+}
+
+/// Stops sending to servers that have left, once they know or don't answer.
+priv fn Node.let_go(mut n: Node) {
+    let all = std.mem.take(mut n.peers)
+    for p in all {
+        let knows = p.matched >= p.leaves && p.told >= p.leaves && !p.waiting
+        if p.leaves == 0 || !(knows || p.quiet >= n.election_ticks) { n.peers.push(move p) }
+    }
+}
+
+/// The servers that answer a leader, itself included. If it isn't `sure`, those count too that it hasn't
+/// heard from yet, for as long as it has only just been elected.
+priv fn Node.reachable(n: Node, sure: bool) -> Vec<u64> {
+    let ids = [n.id]
+    for p in n.peers { if p.quiet < n.election_ticks && (p.answered || !sure) { ids.push(p.id) } }
+    ids
+}
+
+/// Whether the server `id` has all but a message's worth of the leader's entries.
+priv fn Node.is_close(n: Node, id: u64) -> bool {
+    let .Some(i) = n.peer(id) else { return false }
+    let p = n.peers[i].clone()
+    if p.matched == 0 || p.quiet >= n.election_ticks || p.matched < n.start.index { return false }
+    let bytes: u64 = 0
+    for e in n.log[p.matched - n.start.index..] {
+        bytes += e.size()
+        if bytes > n.batch_bytes { return false }
+    }
+    true
 }
 
 /// Takes a message from another server. They may be lost, repeated, late or out of order.
 pub fn Node.receive(mut n: Node, m: Message) {
+    // The sender may be one that this server hasn't heard of yet. If that one is wrong about being in the
+    // group, then it doesn't have all entries either, and can't win an election.
     if m.to != n.id || m.from == n.id { return }
-    let .Some(sender) = place_of(n.voters, m.from) else { return }
     if m.term < n.now.term {
         // The sender is behind. Asking or claiming to lead tells it so; its answers don't matter now.
         match m.body {
@@ -310,7 +508,7 @@ pub fn Node.receive(mut n: Node, m: Message) {
             let led = n.leader.is_some() && n.elapsed < n.election_ticks
             if !led && n.could_lead(last_index, last_term) { n.tell(m.from, .Willing) }
         },
-        .Willing => if n.asking { n.count_vote(sender) },
+        .Willing => if n.asking { n.count_vote(m.from) },
         .AskVote { last_index, last_term } => {
             let granted = n.could_lead(last_index, last_term) && (n.now.vote.is_none() || n.now.vote == .Some(m.from))
             if granted {
@@ -319,10 +517,12 @@ pub fn Node.receive(mut n: Node, m: Message) {
             }
             n.tell(m.from, .Vote(granted))
         },
-        .Vote(granted) => if granted && n.role == Role.Candidate { n.count_vote(sender) },
+        .Vote(granted) => if granted && n.role == Role.Candidate { n.count_vote(m.from) },
         .Append { prev_index, prev_term, entries, committed } => {
             n.hear(m.from)
-            if prev_index > n.last() {
+            if n.is_blank() {
+                n.tell(m.from, .Blank)
+            } else if prev_index > n.last() {
                 n.tell(m.from, .Missing(n.last()))
             } else if prev_index > n.start.index && n.term_at(prev_index) != prev_term {
                 // None of the entries of a term that's wrong here are likely to be right.
@@ -336,26 +536,24 @@ pub fn Node.receive(mut n: Node, m: Message) {
                 n.tell(m.from, .Appended(upto))
             }
         },
-        .Appended(upto) => if n.role == Role.Leader {
-            let p = n.peers[sender]
-            p.waiting = false
-            p.quiet = 0
+        .Appended(upto) => if n.answer_from(m.from) is .Some(i) {
+            let p = n.peers[i].clone()
             p.matched = std.num.max(p.matched, upto)
             p.next = p.matched + 1
-            n.peers[sender] = p
+            n.peers[i] = p
             n.commit()
         },
-        .Missing(try_index) => if n.role == Role.Leader {
-            let p = n.peers[sender]
-            p.waiting = false
-            p.quiet = 0
-            p.next = std.num.max(p.matched + 1, std.num.min(p.next, try_index + 1))
-            n.peers[sender] = p
+        .Missing(try_index) => if n.answer_from(m.from) is .Some(i) {
+            let p = n.peers[i].clone()
+            n.peers[i].next = std.num.max(p.matched + 1, std.num.min(p.next, try_index + 1))
         },
-        .Snapshot { place, at, data, last } => {
+        .Blank => if n.answer_from(m.from) is .Some(i) && n.peers[i].matched == 0 { n.peers[i].next = 0 },
+        .Snapshot { place, members, at, data, last } => {
             n.hear(m.from)
-            if place.index > n.committed {
-                if n.incoming.place != place { n.incoming = Snapshot { place } }
+            if place.index > n.committed || n.is_blank() {
+                if n.incoming.place != place || n.incoming.members != members {
+                    n.incoming = Snapshot { place, members: members.clone() }
+                }
                 if at == n.incoming.data.len() {
                     n.incoming.data.append_copy(data)
                     if last { n.install() }
@@ -367,12 +565,8 @@ pub fn Node.receive(mut n: Node, m: Message) {
                 n.tell(m.from, .Received { index: place.index, bytes: n.incoming.data.len() })
             }
         },
-        .Received { index, bytes } => if n.role == Role.Leader {
-            let p = n.peers[sender]
-            p.waiting = false
-            p.quiet = 0
-            if p.part_of == index { p.received = bytes }
-            n.peers[sender] = p
+        .Received { index, bytes } => if n.answer_from(m.from) is .Some(i) {
+            if n.peers[i].part_of == index { n.peers[i].received = bytes }
         },
         .Outdated => {},
     }
@@ -400,9 +594,7 @@ pub fn Node.saved(mut n: Node, u: Unsaved) {
         n.log_saved = std.num.max(upto, n.snapshot.place.index)
     }
     // A server's own vote and entries count once a crash can't undo them, like anyone else's.
-    if n.disk == n.now && n.role == Role.Candidate {
-        if place_of(n.voters, n.id) is .Some(me) { n.count_vote(me) }
-    }
+    if n.disk == n.now && n.role == Role.Candidate { n.count_vote(n.id) }
     if n.role == Role.Leader { n.commit() }
 }
 
@@ -412,9 +604,9 @@ pub fn Node.take_messages(mut n: Node) -> Vec<Message> {
     if !n.is_saved() { return [] }
     // Entries are left until now, so that many proposals can share a message.
     for i in 0..n.peers.len() {
-        let p = n.peers[i]
+        let p = n.peers[i].clone()
         let news = p.next <= n.last() || p.told < n.committed
-        if n.voters[i] != n.id && (p.heartbeat || (news && !p.waiting)) { n.send_entries(i) }
+        if p.heartbeat || (news && !p.waiting) { n.send_entries(i) }
     }
     std.mem.take(mut n.outbox)
 }
@@ -427,13 +619,18 @@ pub fn Node.take_committed(mut n: Node) -> Vec<Committed> {
         if !n.snapshot_saved { return out }
         n.taken = n.snapshot.place.index
         n.taken_bytes = 0
-        out.push(.Snapshot { place: n.snapshot.place, data: n.snapshot.data.clone() })
+        out.push(.Snapshot { place: n.snapshot.place, members: n.snapshot.members.list.clone(), data: n.snapshot.data.clone() })
     }
     while n.taken < std.num.min(n.committed, n.log_saved) {
         let e = n.log[n.taken - n.start.index].clone()
         n.taken += 1
         n.taken_bytes += e.size()
-        if e.data is .Some(data) { out.push(.Entry { place: Place { index: n.taken, term: e.term }, data: data.clone() }) }
+        let place = Place { index: n.taken, term: e.term }
+        match e.content {
+            .Nothing => {},
+            .Data(data) => out.push(.Entry { place, data: data.clone() }),
+            .Members(m) => out.push(.Members { place, members: m.list.clone() }),
+        }
     }
     out
 }
@@ -453,7 +650,9 @@ pub fn Node.snapshot(mut n: Node, move data: Vec<u8>) {
         if bytes > data.len() { break }
         from -= 1
     }
-    n.snapshot = Snapshot { place: Place { index: n.taken, term: n.term_at(n.taken) }, data }
+    let members = Members {}
+    for g in n.groups { if g.from <= n.taken { members = g.members.clone() } }
+    n.snapshot = Snapshot { place: Place { index: n.taken, term: n.term_at(n.taken) }, members, data }
     n.snapshot_saved = false
     n.taken_bytes = 0
     n.forget(Place { index: from, term: n.term_at(from) })
@@ -478,6 +677,10 @@ pub fn Node.term(n: Node) -> u64 { n.now.term }
 /// The leader of this term, once this server has heard from it.
 pub fn Node.leader(n: Node) -> Option<u64> { n.leader }
 
+/// Who is in the group, as far as this server knows. This is who it sends messages to, so it includes a
+/// change that isn't committed yet. A server that's to be added knows of nobody at first.
+pub fn Node.members(n: Node) -> Vec<Member> { n.group().list.clone() }
+
 /// Whether a server with these last entries has all the committed ones that this server knows of. If it
 /// has fewer, it could be missing one, so it mustn't lead.
 priv fn Node.could_lead(n: Node, last_index: u64, last_term: u64) -> bool {
@@ -485,22 +688,21 @@ priv fn Node.could_lead(n: Node, last_index: u64, last_term: u64) -> bool {
     last_term > ours || (last_term == ours && last_index >= n.last())
 }
 
-/// Whether a leader has lately heard from enough servers to commit anything.
-priv fn Node.is_answered(n: Node) -> bool {
-    let count: u64 = 0
-    for i in 0..n.voters.len() { if n.voters[i] == n.id || n.peers[i].quiet < n.election_ticks { count += 1 } }
-    count * 2 > n.voters.len()
+/// Whether this server may lead. One that's being taken out still may until that's committed, since it
+/// can be the only one that has the change.
+fn Node.may_lead(n: Node) -> bool {
+    let last = n.groups.len() - 1
+    n.group().has_vote(n.id) || (last > 0 && n.groups[last].from > n.committed && n.groups[last - 1].members.has_vote(n.id))
 }
 
 /// Asks the others whether they would vote for this server, and stands for election once enough would.
 fn Node.ask_first(mut n: Node) {
     n.step_down()
     n.wait_again()
+    if !n.may_lead() { return }
     n.asking = true
-    for v in n.voters.clone() {
-        if v != n.id { n.tell(v, .AskFirst { last_index: n.last(), last_term: n.term_at(n.last()) }) }
-    }
-    if place_of(n.voters, n.id) is .Some(me) { n.count_vote(me) }
+    n.tell_voters(.AskFirst { last_index: n.last(), last_term: n.term_at(n.last()) })
+    n.count_vote(n.id)
 }
 
 /// Stands for election in a new term.
@@ -509,9 +711,7 @@ fn Node.stand(mut n: Node) {
     n.role = .Candidate
     n.now.vote = .Some(n.id)
     n.wait_again()
-    for v in n.voters.clone() {
-        if v != n.id { n.tell(v, .AskVote { last_index: n.last(), last_term: n.term_at(n.last()) }) }
-    }
+    n.tell_voters(.AskVote { last_index: n.last(), last_term: n.term_at(n.last()) })
 }
 
 /// Joins a later term as a follower that hasn't voted.
@@ -530,7 +730,7 @@ fn Node.step_down(mut n: Node) {
     n.leader = .None
     n.peers = []
     n.asking = false
-    for v in mut n.votes { v = false }
+    n.votes = []
 }
 
 /// Takes `from` as this term's leader.
@@ -548,12 +748,13 @@ priv fn Node.install(mut n: Node) {
     let place = n.snapshot.place
     // Those after it may be on disk, but they're saved again along with it.
     n.log_saved = place.index
-    // They stay only if this server had the same ones before it.
-    if place.index <= n.last() && n.term_at(place.index) == place.term {
+    // They stay only if this server had the same ones before it. A new one had none.
+    if !n.is_blank() && place.index <= n.last() && n.term_at(place.index) == place.term {
         n.forget(place)
     } else {
         n.log = []
         n.start = place
+        n.groups = [Since { from: place.index, members: n.snapshot.members.clone() }]
     }
     n.committed = place.index
 }
@@ -562,39 +763,45 @@ priv fn Node.install(mut n: Node) {
 priv fn Node.forget(mut n: Node, place: Place) {
     n.log = n.log[place.index - n.start.index..].to_vec()
     n.start = place
+    while n.groups.len() > 1 && n.groups[1].from <= place.index { n.groups = n.groups[1..].to_vec() }
+}
+
+/// Adds an entry to the end.
+priv fn Node.push(mut n: Node, move e: Entry) {
+    if e.content is .Members(m) { n.groups.push(Since { from: n.last() + 1, members: m.clone() }) }
+    n.log.push(e)
 }
 
 priv fn Node.count_vote(mut n: Node, voter: u64) {
-    n.votes[voter] = true
-    let count: u64 = 0
-    for v in n.votes { if v { count += 1 } }
-    if count * 2 <= n.voters.len() { return }
+    if n.votes.contains(voter) { return }
+    n.votes.push(voter)
+    n.votes.sort()
+    if !n.group().is_most(n.votes) { return }
     if n.asking {
         n.stand()
     } else {
         n.role = .Leader
         n.leader = .Some(n.id)
         n.elapsed = 0
-        n.peers = [Peer { next: n.last() + 1 } for _ in n.voters]
+        let next = n.last() + 1
+        n.peers = [Peer { id: m.id, next } for m in n.group().list if m.id != n.id]
         // Entries from earlier terms can only be committed along with one from this term.
-        n.log.push(Entry { term: n.now.term, data: .None })
+        n.push(Entry { term: n.now.term, content: .Nothing })
     }
 }
 
 /// Commits what more than half of the servers have on disk.
 priv fn Node.commit(mut n: Node) {
-    for i in 0..n.voters.len() {
-        let upto = n.has(i)
+    let has: Vec<(u64, u64)> = [(n.id, n.log_saved)]
+    for p in n.peers { has.push((p.id, p.matched)) }
+    for (_, upto) in has {
         // An entry from an earlier term can still be replaced, however many servers have it.
         if upto <= n.committed || n.term_at(upto) != n.now.term { continue }
-        let count: u64 = 0
-        for j in 0..n.voters.len() { if n.has(j) >= upto { count += 1 } }
-        if count * 2 > n.voters.len() { n.committed = upto }
+        if n.group().is_most([h.0 for h in has if h.1 >= upto]) { n.committed = upto }
     }
+    // A leader that was taken out was only still needed for that.
+    if n.is_settled() && !n.group().has_vote(n.id) { n.step_down() }
 }
-
-/// How many of a leader's entries the server at `i` in `voters` has on disk.
-priv fn Node.has(n: Node, i: u64) -> u64 { if n.voters[i] == n.id { n.log_saved } else { n.peers[i].matched } }
 
 /// Puts the leader's entries after the first `at`. Entries that differ go, and all that follow them.
 priv fn Node.put(mut n: Node, at: u64, entries: Vec<Entry>) {
@@ -605,15 +812,16 @@ priv fn Node.put(mut n: Node, at: u64, entries: Vec<Entry>) {
         if i < n.last() {
             if n.term_at(i + 1) == entries[k].term { continue }
             n.log.truncate(i - n.start.index)
+            while n.groups[n.groups.len() - 1].from > i { n.groups.truncate(n.groups.len() - 1) }
             n.log_saved = std.num.min(n.log_saved, i)
         }
-        n.log.push(entries[k].clone())
+        n.push(entries[k].clone())
     }
 }
 
-/// Sends the server at `i` in `voters` what it's missing, as far as that fits in a message.
+/// Sends the server at `i` in `peers` what it's missing, as far as that fits in a message.
 priv fn Node.send_entries(mut n: Node, i: u64) {
-    let p = n.peers[i]
+    let p = n.peers[i].clone()
     if p.next <= n.start.index {
         let place = n.snapshot.place
         if p.part_of != place.index {
@@ -622,7 +830,7 @@ priv fn Node.send_entries(mut n: Node, i: u64) {
         }
         let end = std.num.min(n.snapshot.data.len(), p.received + std.num.max(n.batch_bytes, 1))
         let last = end == n.snapshot.data.len()
-        n.tell(n.voters[i], .Snapshot { place, at: p.received, data: std.slice.to_vec<u8>(n.snapshot.data[p.received..end]), last })
+        n.tell(p.id, .Snapshot { place, members: n.snapshot.members.clone(), at: p.received, data: std.slice.to_vec<u8>(n.snapshot.data[p.received..end]), last })
     } else {
         let entries: Vec<Entry> = []
         let bytes: u64 = 0
@@ -632,7 +840,7 @@ priv fn Node.send_entries(mut n: Node, i: u64) {
             entries.push(e.clone())
         }
         let prev_index = p.next - 1
-        n.tell(n.voters[i], .Append { prev_index, prev_term: n.term_at(prev_index), entries, committed: n.committed })
+        n.tell(p.id, .Append { prev_index, prev_term: n.term_at(prev_index), entries, committed: n.committed })
         p.told = n.committed
     }
     p.waiting = true
@@ -651,7 +859,15 @@ priv fn Node.term_at(n: Node, index: u64) -> u64 {
 }
 
 /// About how much room the entry takes in a message or on disk.
-priv fn Entry.size(e: Entry) -> u64 { 16 + if e.data is .Some(d) { d.len() } else { 0 } }
+priv fn Entry.size(e: Entry) -> u64 {
+    let size: u64 = 16
+    match e.content {
+        .Nothing => {},
+        .Data(data) => size += data.len(),
+        .Members(m) => for x in m.list { size += 24 + x.about.len() },
+    }
+    size
+}
 
 /// Starts a new wait for the leader, of a random length.
 priv fn Node.wait_again(mut n: Node) {
@@ -664,8 +880,25 @@ priv fn Node.tell(mut n: Node, to: u64, move body: Body) {
     n.outbox.push(Message { from: n.id, to, term: n.now.term, body })
 }
 
-/// Where `id` first is in `voters`.
-priv fn place_of(voters: Vec<u64>, id: u64) -> Option<u64> {
-    for i in 0..voters.len() { if voters[i] == id { return .Some(i) } }
-    .None
+/// Sends this to all others that have a vote.
+priv fn Node.tell_voters(mut n: Node, body: Body) {
+    for m in n.group().list.clone() { if m.votes && m.id != n.id { n.tell(m.id, body.clone()) } }
+}
+
+/// Who is in the group now.
+fn Node.group(n: Node) -> view Members from { n } { n.groups[n.groups.len() - 1].members }
+
+/// Whether this server hasn't been told yet who is in the group.
+fn Node.is_blank(n: Node) -> bool { n.group().list.is_empty() }
+
+/// Where the server `id` is in `peers`.
+fn Node.peer(n: Node, id: u64) -> Option<u64> { n.peers.find_index { p => p.id == id } }
+
+/// Notes that the server `id` answered this leader, and says where it is in `peers`.
+priv fn Node.answer_from(mut n: Node, id: u64) -> Option<u64> {
+    let i = n.peer(id)?
+    n.peers[i].waiting = false
+    n.peers[i].quiet = 0
+    n.peers[i].answered = true
+    .Some(i)
 }
