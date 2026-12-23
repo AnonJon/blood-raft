@@ -17,8 +17,8 @@ There are two packages, and the demo:
   cut. You can also bring your own storage.
 - `raft.demo` is a small database made with both, in [`demo`](demo).
 
-You bring the network and the timer. Tested with Blood 0.0.19 and 0.0.20 on ARM: macOS (Apple silicon)
-and Linux.
+You bring the network and the timer. Tested with Blood 0.0.19 and 0.0.20 on Linux (Intel/AMD and
+ARM), and with 0.0.19 on macOS (Apple silicon).
 
 ## Install
 
