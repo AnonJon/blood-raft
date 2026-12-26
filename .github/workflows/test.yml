@@ -23,7 +23,7 @@ jobs:
     env:
       # The machines are slower than most, and some tests go through everything that can happen.
       BLOOD_TEST_TIMEOUT_MS: 120000
-      BLOOD_VERSION: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || '0.0.19' }}
+      BLOOD_VERSION: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || '0.0.24' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
