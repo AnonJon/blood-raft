@@ -1,5 +1,7 @@
 # raft
 
+[![BloodPkg](https://bloodpkg.org/badge/anonjon/blood-raft.svg)](https://bloodpkg.org/pkg/anonjon/blood-raft/)
+
 [Raft](https://raft.github.io) for [Blood](https://blood-lang.org): several servers keep the same list
 of entries, as long as more than half of them are up and can talk to each other.
 
